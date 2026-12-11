@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Run Coverage Feature Extraction (CF-SCD steps 1-2) on a real Mentor
-POWER/DISTANCE export, instead of synthetic data.
+"""Chay Trich xuat dac trung vung phu (Buoc 1-2 cua CF-SCD) tren MOT file
+xuat POWER/DISTANCE THAT cua Mentor, thay vi du lieu tong hop.
 
-A single export like this only covers one time window (e.g. one hour), so
-there isn't yet a multi-day history to build a Baseline / run Spatial
-Change Detection / Root Cause Analysis / Coverage Health Score (steps 3-6) -
-those need the same export repeated daily over 1-4+ weeks. This script
-demonstrates what step 1-2 (Coverage Fingerprint) looks like on genuine
-network data: real RSRP, real distances, real UE positions.
+Mot file xuat nhu the nay CHI bao phu MOT khoang thoi gian (vi du mot
+gio), nen CHUA co du lich su nhieu ngay de xay dung Baseline / chay Phat
+hien bien dong khong gian / Phan tich nguyen nhan / Coverage Health Score
+(Buoc 3-6) - nhung buoc do can file xuat nay duoc LAP LAI HANG NGAY trong
+1-4+ tuan. Script nay chi minh hoa Buoc 1-2 (Coverage Fingerprint) tren DU
+LIEU MANG THAT: RSRP that, khoang cach that, vi tri UE that.
 
-With ``--cell-config``, every measured cell in the POWER records is used -
-not just the serving cell's EC_0, but every candidate/neighbor cell's
-EC_1..EC_11 too - with distance and bearing computed geometrically from
-real site coordinates (Lat/Long + azimuth). Without it, only the serving
-cell is used, with distance from the DISTANCE record and an estimated
-(not exact) site position for bearing.
+Voi ``--cell-config``, MOI cell duoc do trong cac ban ghi POWER deu duoc
+su dung - khong chi EC_0 cua cell dang phuc vu, ma ca EC_1..EC_11 cua MOI
+cell lan can/ung vien - voi khoang cach va goc phuong vi duoc tinh BANG
+HINH HOC tu toa do tram THAT. Khong co tham so nay, CHI cell dang phuc vu
+duoc dung, voi khoang cach lay tu ban ghi DISTANCE va vi tri tram UOC
+LUONG (khong chinh xac tuyet doi) de tinh goc phuong vi.
 
-Usage:
+Cach dung:
     python scripts/run_real_data_demo.py path/to/raw_mentor.txt --out out_real/
     python scripts/run_real_data_demo.py path/to/raw_mentor.txt \\
         --cell-config path/to/cell_config.xlsx --out out_real/
@@ -54,7 +54,11 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
 
+    # ===== Buoc 1-2/4: Doc du lieu dau vao va tinh goc phuong vi =====
     if args.cell_config:
+        # Co file cau hinh cell: dung duong "day du" - lay CA cell dang
+        # phuc vu LAN cell lan can/ung vien (load_mentor_power_measurements),
+        # roi tinh hinh hoc CHINH XAC tu toa do tram that (attach_geometry).
         print(f"[1/4] Parsing {args.mentor_export} - every measured cell "
               "(serving EC_0 AND candidate/neighbor EC_1..EC_11) ...")
         m = load_mentor_power_measurements(args.mentor_export)
@@ -68,6 +72,10 @@ def main():
         print(f"      -> {len(ue):,}/{len(m):,} measurements matched a cell with known site "
               f"coordinates, covering {ue['cell_id'].nunique()} distinct cells")
     else:
+        # Khong co file cau hinh cell: dung duong "don gian" - CHI cell
+        # dang phuc vu (load_mentor_export), khoang cach lay tu ban ghi
+        # DISTANCE, va vi tri tram UOC LUONG (khong chinh xac tuyet doi)
+        # tu cac mau do GAN tram nhat (estimate_site_positions).
         print(f"[1/4] Parsing {args.mentor_export} (serving cell only; pass --cell-config "
               "to also use candidate/neighbor EC_1..EC_11 readings) ...")
         ue = load_mentor_export(args.mentor_export)
@@ -87,18 +95,22 @@ def main():
     print(f"      -> {n_with_bearing:,}/{len(ue):,} samples have a usable bearing, covering "
           f"{n_cells_with_bearing}/{ue['cell_id'].nunique()} cells")
 
+    # ===== Buoc 3/4: Trich xuat Coverage Fingerprint (Buoc 1-2 cua thuat toan) =====
     print("[3/4] Extracting Coverage Fingerprints (Steps 1-2)...")
-    # Finer rings than the pipeline's tuned default (config.py) - this only
-    # produces a stable, informative heatmap because including candidate/
-    # neighbor EC_i readings (see step 1/2 above) pushes per-cell sample
-    # density well above what a single day of serving-cell-only UE Report
-    # normally has.
+    # Dung vong (ring) MIN HON gia tri mac dinh da hieu chuan cua pipeline
+    # (config.py) - chi lam duoc dieu nay vi viec gom ca cac mau cell lan
+    # can/ung vien (xem buoc 1-2 o tren) da day mat do mau TREN TUNG CELL
+    # len CAO HON HAN so voi mot ngay du lieu UE Report san xuat thong
+    # thuong (CHI cell phuc vu), nen heatmap van on dinh o do phan giai min nay.
     cfg = CFSCDConfig(ring_edges_m=[float(x) for x in range(0, 1001, 50)] + [1500.0, 2000.0, 3000.0, 5000.0])
     fp = compute_fingerprints(ue, cfg)
     print(f"      -> {len(fp.scalar)} (cell, day) fingerprint rows, "
           f"{len(cfg.ring_edges_m)} rings x {cfg.n_direction_sectors} directions "
           f"({len(cfg.ring_edges_m) * cfg.n_direction_sectors} bins)")
 
+    # Ghi ra cac file CSV ket qua: du lieu UE Report da xu ly, bang scalar
+    # (Signal+Distance), va VECTOR FINGERPRINT DAY DU (gom ca Ring/
+    # Direction/Grid) cho tung (cell, ngay).
     ue.to_csv(os.path.join(args.out, "ue_reports_parsed.csv"), index=False)
     fp.scalar.reset_index().to_csv(os.path.join(args.out, "coverage_fingerprint_scalar.csv"), index=False)
     fp.full_vector().reset_index().to_csv(os.path.join(args.out, "coverage_fingerprint_full.csv"), index=False)
@@ -107,10 +119,17 @@ def main():
     cols = ["sample_count", "rsrp_mean", "rsrp_median", "pct_good", "pct_poor", "dist_mean", "dist_p90"]
     print(fp.scalar.sort_values("sample_count", ascending=False)[cols].head(15).to_string())
 
+    # ===== Buoc 4/4: Xuat bieu do + bao cao chi tiet cho cac cell tieu bieu =====
     if "bearing_deg" in ue.columns and ue["bearing_deg"].notna().any():
         print(f"\n[4/4] Rendering Coverage Fingerprint reports (heatmap + coverage rose + real points, "
               f"plus a full Signal/Distance/Ring/Direction/Grid feature report) for the "
               f"{args.n_example_cells} best-covered cells...")
+        # Chon cac cell "duoc bao phu TOT NHAT" de minh hoa - do bang so
+        # O (BIN) Ring x Direction CO DU LIEU (density > 0), KHONG phai
+        # chi don thuan theo tong so mau - mot cell co the co NHIEU mau
+        # nhung tat ca deu tap trung o VAI o giong nhau (vi du UE dung
+        # yen tai mot diem), khong the hien duoc "hinh dang" Ring x
+        # Direction da dang bang mot cell co so o duoc phu rong hon.
         rd_dens_cols = [c for c in fp.ring_direction.columns if c.endswith("_density")]
         populated_bins = (fp.ring_direction[rd_dens_cols] > 0).sum(axis=1).sort_values(ascending=False)
         example_cells = [cid for cid, _ in populated_bins.head(args.n_example_cells).index]
@@ -118,7 +137,7 @@ def main():
         os.makedirs(viz_dir, exist_ok=True)
         for cell_id in example_cells:
             fig = fig_cell_coverage_report(fp, ue, cell_id, cfg)
-            safe_name = cell_id.replace("/", "_")
+            safe_name = cell_id.replace("/", "_")  # tranh ky tu "/" trong ten cell bi hieu nham la duong dan thu muc
             out_path = os.path.join(viz_dir, f"{safe_name}.html")
             fig.write_html(out_path)
 

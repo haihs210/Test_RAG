@@ -1,18 +1,25 @@
-"""Step 5 of CF-SCD: Root Cause Analysis & Recommendation.
+"""Buoc 5 cua CF-SCD: Phan tich nguyen nhan goc va de xuat xu ly
+(Root Cause Analysis & Recommendation).
 
-For every anomalous (cell, date) pair, this module:
-  1. Looks at how neighboring cells behaved the same day (localized vs
-     wide-area, e.g. a power-grid or network-change event).
-  2. Scores the fingerprint change pattern against a small expert rule
-     library covering the algorithm's named failure-mode scenarios
-     (Outage, Shadowing, Tilt/Power drift, Azimuth drift, Overshoot).
-  3. Boosts the matching cause when a corroborating Alarm exists.
+Voi moi cap (cell, ngay) da duoc buoc 4 (detection.py) xac nhan la bat
+thuong, module nay thuc hien 3 viec:
+  1. Xem cac cell LAN CAN co cung bat thuong trong CUNG NGAY khong - de
+     phan biet su co CUC BO (chi mot cell) voi su co DIEN RONG (vi du mat
+     dien ca khu vuc, hoac thay doi cau hinh mang quy mo lon).
+  2. Cham diem mau hinh bien dong cua fingerprint theo mot "thu vien luat
+     chuyen gia" nho, ung voi 5 kich ban bat thuong dien hinh cua thuat
+     toan (Outage - mat song, Shadowing - che chan, Tilt/Power drift - sai
+     lech tilt/cong suat, Azimuth drift - sai lech huong anten, Overshoot
+     - vung phu vuot thiet ke).
+  3. Tang diem cho nguyen nhan nao TRUNG KHOP voi mot Alarm (canh bao phan
+     cung/he thong) thuc su xay ra gan thoi diem do, de tang do tin cay.
 
-The rule library is intentionally plain Python (see ``_score_patterns``,
-``RECOMMENDATIONS``, ``ALARM_BOOST``) so it is the artifact that gets
-edited as Step 7's Human-in-the-loop feedback accumulates - tuning the
-expert rule set as verified outcomes come in, without touching the
-detection code.
+Thu vien luat (``_score_patterns``, ``RECOMMENDATIONS``, ``ALARM_BOOST``)
+duoc viet bang Python thuan (khong dung mo hinh hoc may), de day chinh la
+"hien vat" (artifact) duoc chinh sua dan khi phan hoi Human-in-the-loop o
+buoc 7 tich luy - ky su co the dieu chinh trong so/nguong trong cac ham
+nay khi co ket qua xac minh thuc te, ma KHONG can dung cham den code phat
+hien o buoc 4.
 """
 
 from __future__ import annotations
@@ -27,6 +34,8 @@ from scipy.spatial import cKDTree
 from .config import CFSCDConfig
 from .detection import EffectiveBaseline
 
+# Cau khuyen nghi xu ly ung voi tung nguyen nhan (hien thi truc tiep cho
+# ky su van hanh trong bang canh bao/dashboard).
 RECOMMENDATIONS = {
     "OUTAGE": "Kiem tra nguon dien / RRU / truyen dan tai tram; dieu phoi xu ly khan cap.",
     "SHADOWING": "Khao sat thuc dia huong bi che chan; theo doi tien trien, can nhac dieu chinh tilt/cong suat hoac bo sung tram.",
@@ -35,6 +44,10 @@ RECOMMENDATIONS = {
     "OVERSHOOT": "Doi chieu voi nhom cell cung dai/tan/cong nghe; can nhac dieu chinh tilt/cong suat de giam nhieu chong lan.",
 }
 
+# Khi mot Alarm loai nay xuat hien gan thoi diem bat thuong, cong them
+# "amount" diem cho nguyen nhan tuong ung (0.35 tren thang 0-1) - vi day
+# la bang chung TRUC TIEP tu he thong canh bao thiet bi, dang tin cay hon
+# suy luan don thuan tu hinh dang fingerprint.
 ALARM_BOOST = {
     "CELL_OUTAGE": ("OUTAGE", 0.35),
     "TX_POWER_LOW": ("TILT_POWER_DRIFT", 0.35),
@@ -43,23 +56,48 @@ ALARM_BOOST = {
 
 @dataclass
 class NeighborIndex:
+    """Anh xa cell_id -> danh sach cell_id cua cac TRAM lan can (khong gom
+    chinh tram cua no), dung de tinh ty le "bat thuong dien rong" o ham
+    diagnose_alerts.
+    """
+
     cell_to_neighbors: Dict[str, List[str]]
 
 
 def build_neighbor_index(cells: pd.DataFrame, cfg: CFSCDConfig) -> NeighborIndex:
+    """Xay dung chi muc lan can dia ly: voi moi tram (site), tim ra toi da
+    ``cfg.n_neighbors`` tram GAN NHAT trong ban kinh ``cfg.neighbor_radius_m``,
+    roi gop tat ca cac cell thuoc cac tram lan can do lai thanh danh sach
+    "cell lan can" cho tung cell.
+
+    Dung cKDTree (cay k-chieu cua scipy) de tim lang gieng gan nhat hieu
+    qua ve mat tinh toan, thay vi so sanh khoang cach tung cap tram mot
+    (vong lap O(n^2)).
+    """
+    # Moi tram (site) chi lay MOT dong dai dien (toa do x_m, y_m) - nhieu
+    # cell co the chung mot tram (cac huong/sector khac nhau cua cung mot
+    # vi tri lap dat).
     sites = cells.drop_duplicates("site_id")[["site_id", "x_m", "y_m"]].reset_index(drop=True)
     tree = cKDTree(sites[["x_m", "y_m"]].to_numpy())
     site_neighbors: Dict[str, List[str]] = {}
     for i, row in sites.iterrows():
+        # Truy van k tram gan nhat (k = n_neighbors+1 vi ban than tram do
+        # cung se la mot trong cac ket qua gan nhat - voi khoang cach = 0).
         dist, idx = tree.query([row["x_m"], row["y_m"]], k=min(cfg.n_neighbors + 1, len(sites)))
         idx = np.atleast_1d(idx)
         dist = np.atleast_1d(dist)
+        # Loc: chi giu tram nam trong ban kinh cho phep VA khac chinh no
+        # (tranh tram tu coi minh la "lan can cua chinh minh").
         keep = [sites.loc[j, "site_id"] for j, d in zip(idx, dist) if d <= cfg.neighbor_radius_m and sites.loc[j, "site_id"] != row["site_id"]]
         site_neighbors[row["site_id"]] = keep
 
+    # Gom cac cell theo tram (mot tram co the co nhieu cell/sector).
     cells_by_site = cells.groupby("site_id")["cell_id"].apply(list).to_dict()
     cell_to_neighbors: Dict[str, List[str]] = {}
     for _, row in cells.iterrows():
+        # "Cell lan can" cua mot cell = TAT CA cac cell (moi huong/sector)
+        # thuoc cac tram lan can voi tram cua cell do - khong gioi han
+        # chinh xac theo tung sector, chi theo vi tri tram.
         neighbor_sites = site_neighbors.get(row["site_id"], [])
         neigh_cells: List[str] = []
         for s in neighbor_sites:
@@ -69,6 +107,9 @@ def build_neighbor_index(cells: pd.DataFrame, cfg: CFSCDConfig) -> NeighborIndex
 
 
 def _wrap_deg(d):
+    """Dua mot do lech goc ve khoang [-180, 180) do - vi goc 350 do va 10
+    do thuc chat chi cach nhau 20 do (di qua moc 0/360), khong phai 340 do
+    neu tru truc tiep."""
     return (d + 180.0) % 360.0 - 180.0
 
 
@@ -80,21 +121,40 @@ def _score_patterns(
     frac_improved: float,
     baseline_source: str,
 ) -> Dict[str, float]:
+    """Trai tim cua "thu vien luat chuyen gia": voi MOT (cell, ngay) bat
+    thuong, tra ve diem so (0-1, cang cao cang co kha nang dung) cho TUNG
+    nguyen nhan trong 5 nguyen nhan co the. Diem duoc tinh bang cong thuc
+    tuyen tinh co trong so tren cac dac trung da tinh san (rsrp_drop,
+    radius_change, ssi, phan tram sector cai thien/xau di...) - KHONG dung
+    mo hinh hoc may, de de giai thich va de chinh sua thu cong.
+
+    Logic phan biet nguyen nhan dua tren "dau hieu rieng" cua tung loai
+    (xem chu thich tai tung khoi tinh diem ben duoi), khong chi dua vao do
+    lon bien dong noi chung - day la diem mau chot de phan biet chinh xac
+    cac nguyen nhan CO VE GIONG NHAU (vi du Shadowing vs Azimuth drift deu
+    lam SSI giam, nhung mot ben chi MAT tin hieu con ben kia PHAN PHOI LAI
+    tin hieu).
+    """
     rsrp_drop = max(row.get("rsrp_drop_db", 0.0) or 0.0, 0.0)
     radius_change_signed = row.get("radius_change_signed", 0.0) or 0.0
     radius_change = abs(radius_change_signed)
     sample_drop = max(row.get("sample_drop_pct", 0.0) or 0.0, 0.0)
     ssi = row.get("ssi", 1.0)
     ssi = 1.0 if pd.isna(ssi) else ssi
-    shape_changed = 1.0 - max(min(ssi, 1.0), -1.0)  # 0 = identical shape, up to 2
+    shape_changed = 1.0 - max(min(ssi, 1.0), -1.0)  # 0 = hinh dang giong het baseline, toi da 2 = doi nguoc hoan toan
 
     scores: Dict[str, float] = {}
 
+    # --- OUTAGE (mat song/mat nguon): dau hieu chinh la SO MAU DO SUT
+    # GIAM MANH (gan nhu khong con UE nao do duoc cell), cong them tin
+    # hieu con lai (neu co) rat yeu. ---
     scores["OUTAGE"] = float(np.clip(0.7 * min(sample_drop / 0.6, 1.5) + 0.3 * min(rsrp_drop / 15.0, 1.5), 0, 1))
 
-    # Shadowing: one or more sectors go bad, the rest of the fingerprint is
-    # untouched - critically, no sector *improves* (pure blockage, nothing
-    # is redirected there), which is what separates it from Azimuth drift.
+    # --- SHADOWING (che chan vung phu): mot/vai huong (sector) bi xau di
+    # ro ret, phan con lai cua fingerprint KHONG DOI - diem mau chot la
+    # KHONG CO huong nao duoc CAI THIEN (vi day chi la vat can che tin
+    # hieu, khong phai nang luong duoc "chuyen huong" sang noi khac), day
+    # la diem phan biet voi Azimuth drift ben duoi.
     localized_shape_change = 0.05 < frac_degraded < 0.6 and radius_change < 0.20 and sample_drop < 0.3
     no_gain_elsewhere = frac_improved < 0.05
     scores["SHADOWING"] = float(
@@ -108,15 +168,21 @@ def _score_patterns(
         )
     )
 
-    # Tilt/power drift shows up as radius *shrinking* together with an RSRP drop.
+    # --- TILT/POWER DRIFT (sai lech goc nga/cong suat phat): dau hieu la
+    # ban kinh vung phu BI THU HEP (xuong tilt qua sau lam tin hieu khong
+    # vuon xa) DI KEM voi RSRP giam dong thoi (ca hai cung xay ra, khac
+    # voi Outage chi giam sample_count). ---
     radius_change_ref = cfg_default.rule_radius_change_pct
-    shrink = max(-radius_change_signed, 0.0)
+    shrink = max(-radius_change_signed, 0.0)  # chi tinh phan BAN KINH CO LAI (am), bo qua neu ban kinh dang mo rong
     scores["TILT_POWER_DRIFT"] = float(
         np.clip(0.5 * min(shrink / radius_change_ref, 1.5) + 0.5 * min(rsrp_drop / 8.0, 1.5), 0, 1)
     )
 
-    # Azimuth drift: signal is *redistributed*, not just lost - some sectors
-    # improve as the beam points elsewhere, others degrade as it leaves them.
+    # --- AZIMUTH DRIFT (lech huong anten): tin hieu bi PHAN PHOI LAI, chu
+    # khong chi mat di - mot so huong XAU DI trong khi mot so huong khac
+    # LAI DUOC CAI THIEN (vi bup song chinh cua anten da xoay sang huong
+    # khac). Day la ly do frac_improved (ty le sector duoc cai thien) la
+    # yeu to co trong so lon nhat (0.4) trong cong thuc nay. ---
     scores["AZIMUTH_DRIFT"] = float(
         np.clip(
             0.4 * min(frac_improved / 0.2, 1.2)
@@ -128,17 +194,24 @@ def _score_patterns(
         )
     )
 
-    # Overshoot shows up as radius *growing* well beyond the (own or peer-group)
-    # baseline - most often on cells too new to have their own history yet.
-    growth = max(radius_change_signed, 0.0)
+    # --- OVERSHOOT (vung phu vuot thiet ke): doi nguoc voi Tilt/Power
+    # drift - ban kinh hieu dung MO RONG vuot nguong so voi baseline (rieng
+    # cua cell hoac cua nhom peer). Neu baseline dang dung la cua NHOM PEER
+    # (tuc day co the la mot tram MOI, chua co lich su rieng - dung dung
+    # kich ban Overshoot ma thuat toan nham toi), cong them diem thuong
+    # (peer_bonus) vi do chinh la tinh huong dien hinh nhat cua nguyen
+    # nhan nay. ---
+    growth = max(radius_change_signed, 0.0)  # chi tinh phan BAN KINH MO RONG (duong)
     peer_bonus = 0.15 if baseline_source == "peer" else 0.0
     scores["OVERSHOOT"] = float(np.clip(0.75 * min(growth / radius_change_ref, 1.5) + peer_bonus, 0, 1))
 
     return scores
 
 
-# populated by diagnose_alerts() before scoring; kept module-level so
-# _score_patterns can reference the run's threshold without a bigger refactor
+# Duoc _score_patterns() dung de doc cac nguong dang cau hinh (vi du
+# radius_change_pct) - duoc gan lai (ghi de) o dau diagnose_alerts() moi
+# lan goi, de ham _score_patterns khong can nhan them tham so cfg rieng
+# (tranh phai sua lai toan bo chu ky goi ham chi de truyen them mot tham so).
 cfg_default = CFSCDConfig()
 
 
@@ -154,8 +227,14 @@ def diagnose_alerts(
     anomaly_lookup: Dict[tuple, bool],
     cfg: CFSCDConfig,
 ) -> pd.DataFrame:
+    """Ham chinh cua buoc 5: nhan danh sach cac (cell, ngay) da bi danh
+    dau bat thuong o buoc 4 (``alert_keys``), tra ve MOT bang ket qua chan
+    doan cho tung dong - gom nguyen nhan hang dau/thu nhi va do tin cay,
+    de xuat xu ly, pham vi anh huong (cuc bo/dien rong) va cac Alarm da
+    doi chieu khop.
+    """
     global cfg_default
-    cfg_default = cfg
+    cfg_default = cfg  # cap nhat de _score_patterns() doc dung nguong cua lan chay nay
 
     n_dirs = cfg.n_direction_sectors
     sector_width = 360.0 / n_dirs
@@ -170,6 +249,8 @@ def diagnose_alerts(
         det_row = detection.loc[key]
         scal_row = scalar.loc[key] if key in scalar.index else pd.Series(dtype=float)
 
+        # Lay Direction Feature HIEN TAI va BASELINE cua cell nay (dung de
+        # phat hien dau hieu "phan phoi lai tin hieu" cua Azimuth drift).
         curr_dir = direction.loc[key, mean_cols] if key in direction.index else pd.Series(np.nan, index=mean_cols)
         curr_dens = direction.loc[key, dens_cols] if key in direction.index else pd.Series(0.0, index=dens_cols)
         base_dir = direction_baseline.median.loc[key, mean_cols] if key in direction_baseline.median.index else pd.Series(np.nan, index=mean_cols)
@@ -182,19 +263,37 @@ def diagnose_alerts(
         if curr_valid.any() and not curr_dir.isna().all() and not base_dir.isna().all():
             curr_arr = curr_dir.to_numpy(dtype=float)
             base_arr = base_dir.to_numpy(dtype=float)
+            # Chi xet cac sector CO du lieu o CA hien tai VA baseline.
             valid_both = curr_valid & ~np.isnan(curr_arr) & ~np.isnan(base_arr)
             if valid_both.any():
+                # Sector co RSRP cao nhat (sector "dinh") - hien tai va baseline.
                 curr_peak = np.nanargmax(np.where(valid_both, curr_arr, -np.inf))
                 base_peak = np.nanargmax(np.where(valid_both, base_arr, -np.inf))
+                # peak_shift_deg: "dinh" tin hieu da dich chuyen bao nhieu
+                # do - dau hieu truc tiep cho Azimuth drift (anten xoay huong).
                 peak_shift_deg = _wrap_deg((curr_peak - base_peak) * sector_width)
+                # dir_imbalance_delta: do "chenh lech" (max - min) giua cac
+                # sector co tang len khong so voi baseline - tang len
+                # nghia la phan bo tin hieu theo huong dang tro nen MAT CAN
+                # BANG hon (mot ben manh han, mot ben yeu han).
                 dir_imbalance_delta = float(
                     (np.nanmax(curr_arr[valid_both]) - np.nanmin(curr_arr[valid_both]))
                     - (np.nanmax(base_arr[valid_both]) - np.nanmin(base_arr[valid_both]))
                 )
+                # Voi tung sector, so sanh RSRP hien tai vs baseline:
+                # frac_degraded = ty le sector XAU DI ro ret (>6dB);
+                # frac_improved = ty le sector DUOC CAI THIEN ro ret (>6dB).
+                # Day la 2 chi so then chot de phan biet Shadowing (chi co
+                # frac_degraded, khong co frac_improved) voi Azimuth drift
+                # (co CA HAI, vi tin hieu duoc "chuyen" tu huong nay sang
+                # huong khac).
                 delta = curr_arr[valid_both] - base_arr[valid_both]
                 frac_degraded = float((delta < -6.0).mean())
                 frac_improved = float((delta > 6.0).mean())
 
+        # Baseline dang dung la cua chinh cell ("own") hay cua nhom peer
+        # ("peer", khi cell chua du lich su rieng) - anh huong diem
+        # Overshoot (xem _score_patterns).
         baseline_source = det_row.get("baseline_source", "own")
 
         scores = _score_patterns(
@@ -206,6 +305,10 @@ def diagnose_alerts(
             baseline_source,
         )
 
+        # --- Doi chieu Alarm: tim cac Alarm cua CHINH cell nay, co thoi
+        # gian hoat dong (raised_at..cleared_at) GIAO VOI khoang +/-2 ngay
+        # quanh ngay bat thuong. Neu loai Alarm khop voi mot nguyen nhan
+        # da biet (ALARM_BOOST), cong them diem cho nguyen nhan do. ---
         window = alarms[
             (alarms["cell_id"] == cell_id)
             & (alarms["raised_at"] <= date + pd.Timedelta(days=2))
@@ -219,6 +322,14 @@ def diagnose_alerts(
                 scores[cause] = float(np.clip(scores.get(cause, 0.0) + amount, 0, 1))
                 matched_alarms.append(arow["alarm_type"])
 
+        # --- Tuong quan voi cell lan can: neu ty le cell lan can CUNG bat
+        # thuong trong CUNG ngay vuot qua nguong, ket luan day la bien dong
+        # DIEN RONG (vi du su co nguon dien khu vuc, thay doi cau hinh
+        # mang dong loat) thay vi su co RIENG cua tung cell. Khi do, HA
+        # THAP dong loat moi diem nguyen nhan "rieng cua cell" xuong 0.7
+        # lan (vi cac nguyen nhan trong thu vien nay deu la nguyen nhan
+        # CUC BO - mot su co dien rong thuc su can duoc dieu tra rieng,
+        # khong phai do loi cua tung cell don le). ---
         neigh_list = neighbors.cell_to_neighbors.get(cell_id, [])
         if neigh_list:
             anomalous_neighbors = sum(1 for n in neigh_list if anomaly_lookup.get((n, date), False))
@@ -229,6 +340,10 @@ def diagnose_alerts(
         if spatial_scope == "wide-area":
             scores = {k: v * 0.7 for k, v in scores.items()}  # de-prioritize per-cell causes
 
+        # Xep hang cac nguyen nhan theo diem giam dan, lay 2 nguyen nhan
+        # co diem cao nhat (hang dau va hang nhi) de dua vao ket qua -
+        # cung cap ca phuong an du phong neu nguyen nhan hang dau sau nay
+        # bi ky su xac minh la sai.
         ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
         top_cause, top_conf = ranked[0]
         second_cause, second_conf = ranked[1] if len(ranked) > 1 else (None, 0.0)

@@ -1,9 +1,10 @@
-"""Builds the self-contained HTML "Visualization & Operation Layer" dashboard.
+"""Xay dung dashboard HTML doc lap (self-contained) - "Lop hien thi va ho
+tro dieu hanh" (Visualization & Operation Layer) cua thuat toan.
 
-Shows Coverage Health Score by hierarchy level, an alert list with
-recommended actions, and a Coverage Fingerprint map (Ring x Direction)
-showing an anomalous cell before/after the change - e.g. a localized
-antenna-misalignment pattern.
+Hien thi Coverage Health Score theo tung cap phan cap (tinh/thanh, toan
+mang...), danh sach canh bao kem de xuat xu ly, va ban do Coverage
+Fingerprint (Ring x Direction) cho thay mot cell bat thuong TRUOC/SAU khi
+xay ra bien dong - vi du mot mau hinh lech huong anten cuc bo.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from plotly.subplots import make_subplots
 from .config import CFSCDConfig
 from .pipeline import PipelineResult
 
+# Mau sac dung thong nhat xuyen suot dashboard cho tung muc phan hang CHS
+# (Excellent=xanh dam, Good=xanh nhat, Warning=vang, Critical=do).
 CLASS_COLORS = {
     "Excellent": "#2e7d32",
     "Good": "#8bc34a",
@@ -27,12 +30,19 @@ CLASS_COLORS = {
 
 
 def _kpi_cards_html(res: PipelineResult) -> str:
+    """Sinh HTML cho hang the chi so (KPI card) o dau dashboard: CHS toan
+    mang, so luong cell, so canh bao dang hoat dong, va so cell o tung
+    muc phan hang (Excellent/Good/Warning/Critical) - tat ca tinh tren
+    NGAY GAN NHAT co du lieu.
+    """
     chs = res.chs.join(res.fingerprints.scalar[["sample_count"]])
     latest_date = res.fingerprints.scalar.index.get_level_values("date").max()
     latest = chs.xs(latest_date, level="date")
     counts = latest["chs_class"].value_counts()
     n_cells = res.cells["cell_id"].nunique()
     n_alerts = 0 if res.alerts.empty else len(res.alerts)
+    # CHS toan mang = trung binh CO TRONG SO THEO LUU LUONG (sample_count)
+    # cua tat ca cell trong ngay gan nhat.
     network_chs = (latest["chs"] * latest["sample_count"]).sum() / max(latest["sample_count"].sum(), 1)
 
     cards = [
@@ -52,6 +62,12 @@ def _kpi_cards_html(res: PipelineResult) -> str:
 
 
 def _fig_chs_trend(res: PipelineResult, level_col: str) -> go.Figure:
+    """Ve bieu do duong: xu huong CHS THEO THOI GIAN, mot duong rieng cho
+    moi gia tri cua ``level_col`` (vi du: moi tinh/thanh mot duong). Nen
+    bieu do duoc to 3 dai mau (do/vang/xanh) ung voi 3 vung phan hang
+    Critical/Warning/Good-Excellent, giup nguoi xem nhan dien nhanh muc
+    do nghiem trong ma khong can doc so.
+    """
     agg = res.aggregate(level_col).reset_index()
     fig = go.Figure()
     for level, sub in agg.groupby(level_col):
@@ -71,6 +87,9 @@ def _fig_chs_trend(res: PipelineResult, level_col: str) -> go.Figure:
 
 
 def _fig_chs_histogram(res: PipelineResult) -> go.Figure:
+    """Bieu do histogram (chong lop theo mau) cho thay PHAN BO CHS cua
+    TOAN MANG tai ngay gan nhat - moi mau tuong ung mot muc phan hang,
+    giup nhanh chong thay duoc ty le cell o tung muc chat luong."""
     latest_date = res.fingerprints.scalar.index.get_level_values("date").max()
     latest = res.chs.xs(latest_date, level="date")
     fig = go.Figure()
@@ -89,6 +108,10 @@ def _fig_chs_histogram(res: PipelineResult) -> go.Figure:
 
 
 def _fig_cell_timeline(res: PipelineResult, cfg: CFSCDConfig, cell_id: str) -> Optional[go.Figure]:
+    """Bieu do 2 truc tung (dual-axis) cho MOT cell cu the: duong RSRP
+    trung binh thuc te (truc trai) chong len duong CHS (truc phai, net
+    dut) theo thoi gian - giup thay ro moi lien he giua su sut giam tin
+    hieu va diem suc khoe vung phu giam tuong ung."""
     scalar = res.fingerprints.scalar
     if cell_id not in scalar.index.get_level_values("cell_id"):
         return None
@@ -116,6 +139,9 @@ def _fig_cell_timeline(res: PipelineResult, cfg: CFSCDConfig, cell_id: str) -> O
 
 
 def _ring_direction_matrix(row: pd.Series, cfg: CFSCDConfig, metric: str = "mean") -> np.ndarray:
+    """Doi MOT hang cua bang ring_direction (dang "phang", moi o la mot
+    cot rieng ten "rd_{chi_so}_{metric}") thanh MA TRAN 2 CHIEU (so_vong x
+    so_huong) - dang du lieu Plotly Heatmap can de ve."""
     n_rings, n_dirs = len(cfg.ring_edges_m), cfg.n_direction_sectors
     mat = np.full((n_rings, n_dirs), np.nan)
     for r in range(n_rings):
@@ -127,6 +153,11 @@ def _ring_direction_matrix(row: pd.Series, cfg: CFSCDConfig, metric: str = "mean
 
 
 def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str, alert_date, cause: str) -> Optional[go.Figure]:
+    """Ve 2 heatmap canh nhau: ban do Ring x Direction CUA CELL nay TRUOC
+    (khoang 8 ngay truoc ngay canh bao - "truoc") va VAO NGAY canh bao
+    ("sau") - cho phep nguoi xem so sanh TRUC QUAN hinh dang vung phu da
+    thay doi NHU THE NAO, ung voi nguyen nhan da duoc chan doan (``cause``).
+    """
     rd = res.fingerprints.ring_direction
     if cell_id not in rd.index.get_level_values("cell_id"):
         return None
@@ -135,6 +166,10 @@ def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str
     before_candidates = dates[dates < alert_date]
     if len(before_candidates) == 0:
         return None
+    # Lay ngay "truoc" la ngay xa nhat trong toi da 8 ngay gan day TRUOC
+    # ngay canh bao (hoac ngay dau tien neu lich su ngan hon 8 ngay) - du
+    # xa de thay ro su khac biet, nhung van trong pham vi lich su gan
+    # (tranh so sanh voi mot thoi diem qua xa, khong con lien quan).
     before_date = before_candidates[max(0, len(before_candidates) - 8)]
 
     before_mat = _ring_direction_matrix(sub.loc[before_date], cfg)
@@ -146,6 +181,10 @@ def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str
     fig = make_subplots(
         rows=1, cols=2, subplot_titles=(f"Truoc ({before_date.date()})", f"Sau - nghi ngo {cause} ({alert_date.date()})")
     )
+    # Dung CHUNG mot thang mau (zmin/zmax tinh tu ca 2 ma tran) cho CA HAI
+    # heatmap, de mau sac co the so sanh truc tiep giua "truoc" va "sau"
+    # (neu de rieng, moi heatmap se tu dong chuan hoa thang mau rieng,
+    # lam sai lech cam nhan ve muc do thay doi thuc su).
     zmin = np.nanmin([before_mat, after_mat])
     zmax = np.nanmax([before_mat, after_mat])
     fig.add_trace(
@@ -168,6 +207,11 @@ def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str
 
 
 def _alerts_table_html(res: PipelineResult, top_n: int = 30) -> str:
+    """Sinh HTML cho bang danh sach canh bao: lay ``top_n`` canh bao CO
+    CHS THAP NHAT (nghiem trong nhat), moi hang co mot vien mau ben trai
+    (border-left) theo mau phan hang CHS de de nhan dien nhanh bang mat
+    thuong khi luot qua danh sach.
+    """
     if res.alerts.empty:
         return "<p>Khong co canh bao nao.</p>"
     cols = [
@@ -193,6 +237,9 @@ def _alerts_table_html(res: PipelineResult, top_n: int = 30) -> str:
     return f'<table class="alerts-table"><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table>'
 
 
+# CSS noi tuyen (inline) cho toan bo trang dashboard - khong dung file CSS
+# rieng de dam bao output la MOT FILE HTML DUY NHAT, doc lap (co the mo
+# truc tiep tren trinh duyet ma khong can may chu/file di kem nao khac).
 _PAGE_CSS = """
 body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; background: #fafafa; color: #212121; }
 header { background: #0d47a1; color: white; padding: 20px 32px; }
@@ -212,14 +259,31 @@ table.alerts-table td { padding: 6px 8px; border-bottom: 1px solid #eee; }
 
 
 def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, level_col: str = "province", n_examples: int = 4):
+    """Ham chinh: lap rap TAT CA cac bieu do/bang o tren thanh MOT trang
+    HTML duy nhat va ghi ra file ``output_path``.
+
+    Cau truc trang: KPI card -> bieu do xu huong CHS -> histogram CHS ->
+    bang canh bao -> mot vai "vi du minh hoa" chi tiet (timeline + heatmap
+    truoc/sau) cho cac canh bao tieu bieu.
+    """
     figs_html = []
     first = True
     for fig in [_fig_chs_trend(res, level_col), _fig_chs_histogram(res)]:
+        # Chi nhung thu vien Plotly.js (include_plotlyjs="inline") vao
+        # bieu do DAU TIEN - cac bieu do sau dung chung thu vien da nhung
+        # do, tranh lap lai hang tram KB JavaScript nhieu lan trong cung
+        # mot trang.
         figs_html.append(fig.to_html(full_html=False, include_plotlyjs="inline" if first else False))
         first = False
 
     example_html = ""
     if not res.alerts.empty:
+        # Chon cac "vi du minh hoa" de hien thi chi tiet: uu tien MOI
+        # nguyen nhan (top_cause) mot vi du tieu bieu nhat (CHS thap
+        # nhat trong nhom nguyen nhan do), de dashboard the hien DA DANG
+        # cac loai bat thuong chu khong chi toan mot loai; neu chua du
+        # ``n_examples`` vi du theo cach nay, bo sung them cac canh bao
+        # CHS thap nhat con lai cho du so luong.
         by_cell = res.alerts.sort_values("chs").drop_duplicates(subset=["cell_id"])
         one_per_cause = by_cell.sort_values("chs").drop_duplicates(subset=["top_cause"])
         remaining = n_examples - len(one_per_cause)
@@ -236,6 +300,9 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
             if parts:
                 example_html += f'<section><h2>Vi du: {row["cell_id"]} ({row.get("top_cause","?")}, CHS={row["chs"]:.1f})</h2>' + "".join(parts) + "</section>"
 
+    # Lap rap khung HTML tong the: header -> cac section theo thu tu -
+    # toan bo noi dung (CSS, bieu do, bang) deu duoc nhung TRUC TIEP vao
+    # file nay, khong tham chieu toi tai nguyen ben ngoai nao.
     html = f"""<!doctype html>
 <html lang="vi">
 <head>

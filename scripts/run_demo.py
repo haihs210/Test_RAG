@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Run the full CF-SCD pipeline on synthetic data and write an alerts CSV +
-an HTML dashboard.
+"""Script demo: chay TRON VEN pipeline CF-SCD tren DU LIEU TONG HOP
+(synthetic), ghi ra file CSV danh sach canh bao + mot dashboard HTML.
 
-Example:
+Vi du:
     python scripts/run_demo.py --n-cells 200 --n-days 35 \\
         --samples-per-cell-day 1500 --out out/
 
-For a "large sample data" style run (multi-million UE Report rows):
+De chay voi quy mo "du lieu mau lon" (hang trieu dong UE Report):
     python scripts/run_demo.py --n-cells 500 --n-days 30 \\
         --samples-per-cell-day 3000 --out out/
 """
@@ -18,6 +18,9 @@ import os
 import sys
 import time
 
+# Chen thu muc GOC cua repo vao dau sys.path, de script nay chay duoc
+# TRUC TIEP (vi du `python scripts/run_demo.py`) ma khong can cai dat
+# package `coverage_intelligence` truoc, du chay tu BAT KY thu muc lam viec nao.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from coverage_intelligence import CFSCDConfig, CoverageIntelligencePipeline  # noqa: E402
@@ -36,6 +39,7 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
 
+    # ===== Buoc 1/3: Sinh du lieu tong hop =====
     print(f"[1/3] Generating synthetic UE Report / RF config / Alarm data "
           f"({args.n_cells} cells x {args.n_days} days x ~{args.samples_per_cell_day} samples/cell/day)...")
     t0 = time.time()
@@ -48,9 +52,13 @@ def main():
     print(f"      -> {len(ue_reports):,} UE Report rows, {len(cells)} cells, {len(alarms)} alarms "
           f"({time.time() - t0:.1f}s)")
 
+    # Ghi ra file cau hinh cell day du, va MOT PHAN NHO (5000 dong dau)
+    # cua UE Report lam ban xem truoc - KHONG ghi toan bo UE Report ra
+    # CSV, vi voi quy mo lon (hang trieu dong) file se qua nang ne.
     cells.to_csv(os.path.join(args.out, "cells.csv"), index=False)
     ue_reports.head(5000).to_csv(os.path.join(args.out, "ue_reports_preview.csv"), index=False)
 
+    # ===== Buoc 2/3: Chay toan bo pipeline CF-SCD (6 buoc dau) =====
     print("[2/3] Running the CF-SCD pipeline (feature extraction -> baseline -> "
           "detection -> RCA -> Coverage Health Score)...")
     t0 = time.time()
@@ -63,11 +71,14 @@ def main():
     result.alerts.to_csv(alerts_path, index=False)
     print(f"      -> alerts written to {alerts_path}")
 
+    # ===== Buoc 3/3: Xuat dashboard HTML =====
     print("[3/3] Building HTML dashboard...")
     dash_path = os.path.join(args.out, "dashboard.html")
     build_dashboard(result, pipeline.cfg, dash_path)
     print(f"      -> dashboard written to {dash_path}")
 
+    # In nhanh 10 canh bao NGHIEM TRONG NHAT (CHS thap nhat) ra man hinh
+    # console, de nguoi dung thay ket qua ngay ma khong can mo file dashboard.
     if not result.alerts.empty:
         print("\nTop 10 most critical alerts:")
         cols = [c for c in ["date", "cell_id", "province", "band", "chs", "chs_class", "top_cause", "recommendation"] if c in result.alerts.columns]
