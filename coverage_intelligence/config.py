@@ -1,0 +1,159 @@
+"""Các tham số có thể tinh chỉnh của pipeline CF-SCD.
+
+Mọi ngưỡng bên dưới đều là điểm khởi đầu lấy theo khuyến nghị của bản thân
+thuật toán (ví dụ: cửa sổ baseline 7-30 ngày). Các giá trị này được thiết
+kế để hiệu chỉnh lại theo từng thị trường/mạng lưới thực tế thông qua cơ
+chế phản hồi Human-in-the-loop (con người xác nhận lại kết quả) mô tả ở
+bước 7 của thuật toán (xem `pipeline.FeedbackStore`).
+
+Toàn bộ pipeline (features -> baseline -> detection -> rca -> health_score)
+đều nhận một đối tượng `CFSCDConfig` làm tham số đầu vào, nên muốn thay đổi
+hành vi thuật toán chỉ cần tạo một `CFSCDConfig` khác, không cần sửa code
+logic.
+"""
+
+from dataclasses import dataclass, field
+from typing import List
+
+
+@dataclass
+class CFSCDConfig:
+    # ===== Hình học Coverage Fingerprint (Buoc 1-2: trich xuat dac trung) =====
+    # Danh sach cac "mep vong" (ring edges) tinh bang met, dung de chia
+    # khong gian xung quanh moi cell thanh cac vong dong tam (Ring Feature).
+    # Vi du mac dinh [0, 200, 500, 1000, 2000, 5000] nghia la co 6 vong:
+    # 0-200m, 200-500m, 500-1000m, 1000-2000m, 2000-5000m va vong cuoi
+    # (>5000m, khong gioi han).
+    #
+    # Gia tri mac dinh nay duoc hieu chuan theo mat do mau cua ban tong
+    # hop hang ngay (daily-aggregate) ma pipeline tong hop/san xuat/bo phan
+    # tich bien dong thuc te su dung. Vong cang min (nhieu vong, moi vong
+    # hep) thi can cang nhieu mau trong moi o (bin) de ket qua on dinh
+    # (xem giai thich chi tiet trong docs/algorithm_analysis.md) -
+    # scripts/run_real_data_demo.py dung mot cau hinh vong min hon (~50m)
+    # vi no khai thac them du lieu tu cac cell lan can/candidate (EC_1..
+    # EC_11), nen mat do mau tren moi cell cao hon han so voi mot ngay du
+    # lieu UE Report san xuat thong thuong.
+    ring_edges_m: List[float] = field(
+        default_factory=lambda: [0, 200, 500, 1000, 2000, 5000]
+    )
+    # So luong "lat cat" theo huong (Direction Feature): chia 360 do thanh
+    # bao nhieu cung (sector). Mac dinh 12 sector => moi sector rong 30 do.
+    n_direction_sectors: int = 12  # 30 degrees per sector
+    # Kich thuoc mot o luoi Descartes (Grid Feature), tinh bang met.
+    grid_cell_m: float = 500.0
+    # Nua chieu rong vung luoi (met) quanh tam cell, theo ca truc x va y -
+    # luoi se bao phu tu -grid_half_extent_m den +grid_half_extent_m.
+    grid_half_extent_m: float = 2500.0  # grid covers [-extent, +extent] on x/y
+
+    # Trong so do tin cay cho moi o (bin) Ring/Direction/Grid: cong thuc la
+    # confidence = count / (count + confidence_half_count), nghia la khi so
+    # mau (count) trong mot o bang dung confidence_half_count thi do tin
+    # cay = 0.5. Gia tri cang nho => tin tuong ngay ca khi it mau; gia tri
+    # cang lon => doi hoi nhieu mau hon moi coi gia tri trung binh cua o
+    # do la dang tin cay. Dung de hien thi do mo/do tin cay tren bieu do
+    # (xem real_data_viz.py) va co the dung de loc bot cac o qua it mau
+    # khi phan tich.
+    confidence_half_count: float = 5.0
+
+    # Nguong phan loai chat luong tin hieu (don vi dBm) dung cho Signal
+    # Feature: mau co RSRP >= rsrp_good_dbm duoc tinh la "tot"; mau co
+    # RSRP <= rsrp_poor_dbm duoc tinh la "kem". Day cung la 2 moc dung de
+    # chuan hoa thanh phan "chat luong tin hieu" trong Coverage Health
+    # Score (xem health_score.py).
+    rsrp_good_dbm: float = -95.0
+    rsrp_poor_dbm: float = -110.0
+
+    # ===== Xay dung duong chuan Baseline (Buoc 3) =====
+    # Do dai cua so lich su (tinh bang ngay) dung de tinh trung binh/trung
+    # vi/MAD cho tung cell - nam trong khoang 7-30 ngay ma thuat toan
+    # khuyen nghi. Cua so dai hon => baseline on dinh hon nhung phan ung
+    # cham hon voi thay doi that su (vi du sau khi toi uu mang).
+    baseline_window_days: int = 14  # within the algorithm's recommended 7-30 day range
+    # So ngay lich su toi thieu can co (sau khi da loai ngay ngoai
+    # lai/su co) thi baseline cua mot cell moi duoc coi la "hop le"
+    # (is_valid=True). Cell chua du so ngay nay se duoc baseline.py
+    # chuyen sang dung baseline nhom peer (cung band/tech) thay the.
+    min_baseline_days: int = 5
+    # He so quy doi MAD (Median Absolute Deviation) ve don vi tuong duong
+    # do lech chuan (std-dev) cua phan phoi chuan - hang so thong ke
+    # chuan 1.4826, giup cac nguong z-score (vi du trong EWMA/CUSUM) duoc
+    # dien giai nhu "so lan do lech chuan" quen thuoc.
+    mad_scale: float = 1.4826  # scales MAD to be comparable to a std-dev
+
+    # ===== Phat hien bien dong khong gian - Spatial Change Detection (Buoc 4) =====
+    # --- Nguong cho bo phat hien dua tren luat (Rule-based Detection) ---
+    # Canh bao neu RSRP trung binh giam >= 6 dB so voi baseline.
+    rule_rsrp_drop_db: float = 6.0          # rule-based: mean RSRP drop
+    # Canh bao neu ban kinh hieu dung (dist_p90) thay doi (tang hoac
+    # giam) >= 30% so voi baseline.
+    rule_radius_change_pct: float = 0.30    # rule-based: effective radius change
+    # Canh bao kieu "mat song" (outage-style): so luong mau do (sample
+    # count) sut giam >= 60% so voi baseline - dau hieu dac trung cua su
+    # co mat nguon/mat song RRU.
+    rule_sample_drop_pct: float = 0.60      # rule-based: outage-style sample collapse
+    # --- Nguong cho Spatial Similarity Index (SSI) ---
+    # Neu do tuong dong (SSI, thang -1..1, cang gan 1 cang giong baseline
+    # ve "hinh dang" phan bo khong gian) tut xuong duoi nguong nay thi coi
+    # la bien dong khong gian cuc bo. Luu y: trong thuc nghiem SSI o trang
+    # thai binh thuong thuong rat cao (~0.99), nen nguong nay cung phai
+    # dat gan 1 (0.985) chu khong phai o muc giua thang do nhu truc giac
+    # thong thuong (xem phan phan tich trong docs/algorithm_analysis.md).
+    ssi_alert_threshold: float = 0.985      # below this similarity -> spatial change
+    # --- Tham so cho bo phat hien chuoi thoi gian (Time-series Detection) ---
+    # He so lam muot cua EWMA (Exponentially Weighted Moving Average):
+    # gia tri cang lon thi EWMA bam sat du lieu moi nhat cang nhanh.
+    ewma_alpha: float = 0.3
+    # Nguong z-score (so lan MAD) de EWMA phat tin hieu canh bao.
+    ewma_z_threshold: float = 3.0
+    # Tham so cua CUSUM (Cumulative Sum control chart): "k" la do chenh
+    # lech toi thieu (tinh theo don vi MAD cua baseline) truoc khi duoc
+    # tinh vao tong luy ke - giup loc bot nhieu nho, chi tich luy lech
+    # thuc su co y nghia.
+    cusum_k: float = 0.5   # slack, in baseline MAD units
+    # "h" la nguong quyet dinh (decision interval, don vi MAD): khi tong
+    # luy ke CUSUM vuot qua h thi phat canh bao.
+    cusum_h: float = 5.0   # decision interval, in baseline MAD units
+    # Do dai cua so (so ngay) dung de tinh xu huong truot (trend) trong
+    # bo phat hien "STL-lite" (ban rut gon cua STL decomposition).
+    stl_window: int = 7
+    # Nguong z-score cho phan du (residual) sau khi tru xu huong truot.
+    stl_z_threshold: float = 3.0
+    # So luong phuong phap (trong 3 phuong phap: rule-based, SSI,
+    # time-series) can "dong y" (bo phieu) thi moi chinh thuc phat sinh
+    # canh bao - day la co che Ensemble Voting giup giam ty le canh bao
+    # gia, vi chi mot phuong phap bao dong rieng le co the la nhieu/sai.
+    ensemble_votes_required: int = 2  # out of {rule, ssi, time-series}
+
+    # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
+    # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh
+    # ty le tuong quan bat thuong (dung de phan biet su co cuc bo voi su
+    # co dien rong - xem rca.build_neighbor_index).
+    n_neighbors: int = 6
+    # Ban kinh toi da (met) de mot cell/tram khac duoc coi la "lan can".
+    neighbor_radius_m: float = 1500.0
+    # Nguong ty le cell lan can cung bat thuong dong thoi: neu ty le nay
+    # >= nguong thi ket luan day la bien dong "dien rong" (wide-area, vi
+    # du do thay doi cau hinh mang quy mo lon hoac mat dien khu vuc) thay
+    # vi su co rieng cua tung cell.
+    neighbor_corr_threshold: float = 0.6  # shared-anomaly ratio -> "wide-area"
+
+    # ===== Coverage Health Score (Buoc 6) =====
+    # Trong so cua 5 thanh phan cau thanh chi so suc khoe vung phu (CHS,
+    # thang diem 0-100). Tong 5 trong so phai bang 1.0. Y nghia tung
+    # thanh phan xem chi tiet trong health_score.compute_health_score.
+    chs_weights: dict = field(
+        default_factory=lambda: {
+            "signal_quality": 0.30,            # chat luong tin hieu (RSRP)
+            "fingerprint_stability": 0.25,     # do on dinh cua Coverage Fingerprint (SSI)
+            "spatial_change_magnitude": 0.25,  # do lon cua bien dong khong gian phat hien duoc
+            "rca_severity": 0.10,              # muc do nghiem trong cua nguyen nhan da chan doan
+            "impact": 0.10,                    # muc do anh huong (trong so theo luu luong/traffic)
+        }
+    )
+    # Cac nguong phan hang CHS thanh 4 muc: >= chs_excellent la "Excellent",
+    # tu chs_good den duoi chs_excellent la "Good", tu chs_warning den
+    # duoi chs_good la "Warning", con lai (duoi chs_warning) la "Critical".
+    chs_excellent: float = 85.0
+    chs_good: float = 70.0
+    chs_warning: float = 50.0  # below this -> Critical
