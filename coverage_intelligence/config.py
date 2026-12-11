@@ -1,14 +1,14 @@
-"""Các tham số có thể tinh chỉnh của pipeline CF-SCD.
+"""Cac tham so co the tinh chinh cua pipeline CF-SCD.
 
-Mọi ngưỡng bên dưới đều là điểm khởi đầu lấy theo khuyến nghị của bản thân
-thuật toán (ví dụ: cửa sổ baseline 7-30 ngày). Các giá trị này được thiết
-kế để hiệu chỉnh lại theo từng thị trường/mạng lưới thực tế thông qua cơ
-chế phản hồi Human-in-the-loop (con người xác nhận lại kết quả) mô tả ở
-bước 7 của thuật toán (xem `pipeline.FeedbackStore`).
+Moi nguong ben duoi deu la diem khoi dau lay theo khuyen nghi cua ban than
+thuat toan (vi du: cua so baseline 7-30 ngay). Cac gia tri nay duoc thiet
+ke de hieu chinh lai theo tung thi truong/mang luoi thuc te thong qua co
+che phan hoi Human-in-the-loop (con nguoi xac nhan lai ket qua) mo ta o
+buoc 7 cua thuat toan (xem `pipeline.FeedbackStore`).
 
-Toàn bộ pipeline (features -> baseline -> detection -> rca -> health_score)
-đều nhận một đối tượng `CFSCDConfig` làm tham số đầu vào, nên muốn thay đổi
-hành vi thuật toán chỉ cần tạo một `CFSCDConfig` khác, không cần sửa code
+Toan bo pipeline (features -> baseline -> detection -> rca -> health_score)
+deu nhan mot doi tuong `CFSCDConfig` lam tham so dau vao, nen muon thay doi
+hanh vi thuat toan chi can tao mot `CFSCDConfig` khac, khong can sua code
 logic.
 """
 
@@ -18,7 +18,7 @@ from typing import List
 
 @dataclass
 class CFSCDConfig:
-    # ===== Hình học Coverage Fingerprint (Buoc 1-2: trich xuat dac trung) =====
+    # ===== Hinh hoc Coverage Fingerprint (Buoc 1-2: trich xuat dac trung) =====
     # Danh sach cac "mep vong" (ring edges) tinh bang met, dung de chia
     # khong gian xung quanh moi cell thanh cac vong dong tam (Ring Feature).
     # Vi du mac dinh [0, 200, 500, 1000, 2000, 5000] nghia la co 6 vong:

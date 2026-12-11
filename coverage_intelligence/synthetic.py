@@ -259,10 +259,12 @@ def _propagation_rsrp(
     h_loss = np.minimum(12.0 * (h_delta / beamwidth_h) ** 2, 25.0)
 
     # --- Suy hao do lech huong doc (vertical/tilt pattern loss) ---
-    # Tinh goc ngang (elevation) tu tram den UE dua tren chieu cao anten
-    # (tru di chieu cao UE gia dinh 1.5m) va khoang cach, roi so sanh voi
-    # tong goc nga (tilt_deg) cua anten - cung dung cong thuc suy hao kieu
-    # bup song nhu truc ngang, cat tran 20dB.
+    # elevation_deg: goc (elevation angle) cua duong thang tu anten toi UE
+    # so voi mat phang nam ngang, tinh tu chenh lech chieu cao (chieu cao
+    # anten tru di chieu cao UE gia dinh 1.5m) va khoang cach ngang d. So
+    # sanh elevation_deg voi goc nga (tilt_deg) cua anten de ra v_delta, roi
+    # ap dung cung cong thuc suy hao kieu bup song nhu truc ngang (phan
+    # tren) nhung cho mat phang doc, cat tran 20dB.
     elevation_deg = np.degrees(np.arctan2(np.maximum(height_m - 1.5, 1.0), d))
     v_delta = elevation_deg - tilt_deg
     v_loss = np.minimum(12.0 * (v_delta / beamwidth_v) ** 2, 20.0)
