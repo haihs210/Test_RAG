@@ -20,8 +20,12 @@ pip install -r requirements.txt
 python scripts/run_demo.py --n-cells 120 --n-days 35 --samples-per-cell-day 1500 --out out/
 
 # Real Mentor export -> Coverage Fingerprint only (steps 1-2; see "Two data modes" below)
-python scripts/run_real_data_demo.py path/to/raw_mentor.txt \
+python scripts/run_real_data_demo.py path/to/raw_mentor.txt.gz \
     --cell-config path/to/cell_config.xlsx --out out_real/
+
+# Azimuth audit (serving direction vs declared azimuth) -> Excel
+python scripts/azimuth_audit.py path/to/raw_mentor.txt.gz --cell-config path/to/cell_config.xlsx \
+    --out out_real/azimuth_audit.xlsx
 
 # Tests
 python -m pytest tests/ -q
@@ -63,6 +67,25 @@ independent producers build that shape:
   `scripts/run_real_data_demo.py` only exercises Coverage Fingerprint
   extraction (steps 1-2), not baseline/detection/RCA/CHS - those need the
   same export repeated daily and concatenated.
+
+### Real-data ingestion and cleaning (`mentor_log.py`)
+
+`read_mentor_power_log` streams the raw log (`.txt`/`.txt.gz`) in chunks,
+reading only the needed columns, into a long table (one row per measured
+cell per POWER record) with `weight_s` (seconds the record represents),
+`report_type` (`Value 0`), `location_profile`, `is_static`, `pci`. A 1-hour
+HCM log (5.3M rows) loads in ~1 min / ~1 GB; reading it whole with
+`pd.read_csv` used to run out of memory. `load_mentor_power_measurements`
+now routes through it (same output columns, no cleaning).
+`clean_measurements` applies the A3 rules (drop `Weight`=0, `Unidentified`,
+NR legs, SECONDARY with RSRQ <= -19.5 dB) and returns a per-rule report;
+`limit_hotspots` flags/caps coordinates that >= 50 distinct calls were
+geolocated onto (A4; default policy `cap`, 20 calls per (point, cell)).
+`loader_cell_config.load_cell_config_xlsx` resolves column names by alias
+(old and new export formats) and attaches `attrs["quality_report"]`.
+`config.real_data_ring_edges()` gives the real-data ring layout (50 m to
+1500 m, then 2/3/5 km). `azimuth_audit.py` is an analysis tool outside the
+7-step pipeline.
 
 ### The 7-step pipeline (`pipeline.py` orchestrates all of it)
 

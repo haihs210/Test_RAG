@@ -32,9 +32,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np  # noqa: E402
 
-from coverage_intelligence.config import CFSCDConfig  # noqa: E402
+from coverage_intelligence.config import CFSCDConfig, real_data_ring_edges  # noqa: E402
 from coverage_intelligence.features import compute_fingerprints  # noqa: E402
 from coverage_intelligence.loader_cell_config import attach_geometry, load_cell_config_xlsx  # noqa: E402
+from coverage_intelligence.mentor_log import (  # noqa: E402
+    CleaningRules,
+    HotspotRules,
+    clean_measurements,
+    limit_hotspots,
+    read_mentor_power_log,
+    save_measurements,
+)
 from coverage_intelligence.loader_mentor import (  # noqa: E402
     estimate_site_positions,
     load_mentor_export,
@@ -50,6 +58,16 @@ def main():
     parser.add_argument("--out", type=str, default="out_real")
     parser.add_argument("--site-max-distance-m", type=float, default=60.0)
     parser.add_argument("--n-example-cells", type=int, default=6, help="How many per-cell 2-panel heatmaps to render")
+    parser.add_argument("--no-clean", action="store_true",
+                        help="Bo qua bo loc A3 (giu Unidentified, NR, SECONDARY o san RSRQ, Weight=0)")
+    parser.add_argument("--hotspot-min-calls", type=int, default=50,
+                        help="A4: so cuoc goi toi thieu tai mot toa do de coi la diem hut")
+    parser.add_argument("--hotspot-policy", choices=["flag", "cap", "drop"], default="cap",
+                        help="A4: cach xu ly diem hut (mac dinh cap)")
+    parser.add_argument("--hotspot-max-calls", type=int, default=20,
+                        help="A4 (policy=cap): so cuoc goi toi da giu cho moi cap (diem hut, cell)")
+    parser.add_argument("--save-parquet", type=str, default=None,
+                        help="Luu bang phep do da lam sach ra parquet (can pyarrow)")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -61,13 +79,34 @@ def main():
         # roi tinh hinh hoc CHINH XAC tu toa do tram that (attach_geometry).
         print(f"[1/4] Parsing {args.mentor_export} - every measured cell "
               "(serving EC_0 AND candidate/neighbor EC_1..EC_11) ...")
-        m = load_mentor_power_measurements(args.mentor_export)
+        m = read_mentor_power_log(args.mentor_export)
         print(f"      -> {len(m):,} power measurements, {m['cell_id'].nunique()} distinct cells "
               f"(serving+candidate), time span {m['timestamp'].min()} .. {m['timestamp'].max()}")
+        if not args.no_clean:
+            m, clean_report = clean_measurements(m, CleaningRules())
+            clean_report.to_csv(os.path.join(args.out, "cleaning_report.csv"), index=False, encoding="utf-8-sig")
+            print("      A3 - lam sach:")
+            for _, r in clean_report.iterrows():
+                print(f"         - {r['quy_tac']}: loai {r['so_phep_do_bi_loai']:,} ({r['ty_le']:.1%}), con {r['con_lai']:,}")
+        m, hotspots, hs = limit_hotspots(m, HotspotRules(
+            min_calls=args.hotspot_min_calls, policy=args.hotspot_policy,
+            max_calls_per_point_cell=args.hotspot_max_calls))
+        hotspots.to_csv(os.path.join(args.out, "hotspot_points.csv"), index=False)
+        print(f"      A4 - diem hut (>= {args.hotspot_min_calls} cuoc goi): {hs['so_diem_hut']} diem, "
+              f"{hs['phep_do_tai_diem_hut']:,} phep do ({hs['ty_le_phep_do_tai_diem_hut']:.1%}); "
+              f"policy={hs['chinh_sach']}, bo {hs['phep_do_bi_bo']:,}")
+        if args.save_parquet:
+            save_measurements(m, args.save_parquet)
 
         print(f"[2/4] Parsing {args.cell_config} and computing REAL distance+bearing "
               "for every measurement (site coords + azimuth)...")
         cell_config = load_cell_config_xlsx(args.cell_config)
+        quality = cell_config.attrs.get("quality_report")
+        if quality is not None:
+            quality.to_csv(os.path.join(args.out, "cell_config_quality.csv"), index=False, encoding="utf-8-sig")
+            print("      A2 - chat luong file cell:")
+            for _, r in quality.iterrows():
+                print(f"         - {r['van_de']}: {r['so_cell']}")
         ue = attach_geometry(m, cell_config)
         print(f"      -> {len(ue):,}/{len(m):,} measurements matched a cell with known site "
               f"coordinates, covering {ue['cell_id'].nunique()} distinct cells")
@@ -102,7 +141,8 @@ def main():
     # can/ung vien (xem buoc 1-2 o tren) da day mat do mau TREN TUNG CELL
     # len CAO HON HAN so voi mot ngay du lieu UE Report san xuat thong
     # thuong (CHI cell phuc vu), nen heatmap van on dinh o do phan giai min nay.
-    cfg = CFSCDConfig(ring_edges_m=[float(x) for x in range(0, 1001, 50)] + [1500.0, 2000.0, 3000.0, 5000.0])
+    # B3: vong 50 m (chia du 12 huong) toi 1.500 m, sau do noi rong 2/3/5 km.
+    cfg = CFSCDConfig(ring_edges_m=real_data_ring_edges())
     fp = compute_fingerprints(ue, cfg)
     print(f"      -> {len(fp.scalar)} (cell, day) fingerprint rows, "
           f"{len(cfg.ring_edges_m)} rings x {cfg.n_direction_sectors} directions "

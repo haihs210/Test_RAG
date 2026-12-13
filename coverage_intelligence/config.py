@@ -157,3 +157,25 @@ class CFSCDConfig:
     chs_excellent: float = 85.0
     chs_good: float = 70.0
     chs_warning: float = 50.0  # below this -> Critical
+
+
+def real_data_ring_edges(
+    fine_step_m: float = 50.0,
+    fine_until_m: float = 1500.0,
+    coarse_edges_m=(2000.0, 3000.0, 5000.0),
+) -> List[float]:
+    """Mep vong cho du lieu Mentor that (B3).
+
+    Vong deu ``fine_step_m`` (mac dinh 50 m) tu 0 toi ``fine_until_m``
+    (mac dinh 1.500 m); sau moc do mat do mau thua dan nen cac vong duoc
+    noi rong theo ``coarse_edges_m``. Moi vong deu duoc chia du 12 huong
+    (``n_direction_sectors``), ke ca cac vong gan tram.
+
+    Khong dung lam mac dinh cua ``CFSCDConfig`` - xem ghi chu o
+    ``ring_edges_m`` va CLAUDE.md (vong min lam tang bao dong gia tren du
+    lieu tong hop hang ngay).
+    """
+    n_fine = int(round(fine_until_m / fine_step_m))
+    edges = [round(i * fine_step_m, 6) for i in range(n_fine + 1)]
+    edges += [float(e) for e in coarse_edges_m if e > fine_until_m]
+    return edges

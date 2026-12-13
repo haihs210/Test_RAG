@@ -19,6 +19,8 @@ dong: Onair/Offair).
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 from pyproj import Transformer
@@ -33,40 +35,100 @@ from .loader_mentor import _derive_site_id, estimate_site_positions
 # cell co ban kinh phu song lon hon nhieu).
 _LATLON_TO_UTM48N = Transformer.from_crs("EPSG:4326", "EPSG:32648", always_xy=True)
 
-# Anh xa tu TEN COT TIENG VIET trong file xuat sang TEN COT NOI BO (tieng
-# Anh, snake_case) ma phan con lai cua code su dung.
-_COLUMN_MAP = {
-    "Tên trên hệ thống": "cell_id",
-    "Longtitude": "lon",
-    "Latitude": "lat",
-    "pci": "pci",
-    "tac": "tac",
-    "lcrid": "lcrid",
-    "Băng tần": "band",
-    "Antenna gain": "antenna_gain",
-    "Antenna high": "antenna_height_m",
-    "Mechaincal tilt": "mech_tilt_deg",
-    "Electrical tilt": "elec_tilt_deg",
-    "Total tilt": "total_tilt_deg",
-    "azimuth": "azimuth_deg",
-    "Trạng thái hoạt động": "status",
+# Anh xa TEN COT NOI BO -> cac ten cot co the gap trong file xuat (A2).
+# File cell da thay doi dinh dang qua cac lan xuat (vi du ``azimuth`` ->
+# ``AZIMUTH_TEMP`` -> ``AZIMUTH``, ``pci`` -> ``PhyCellID``), nen loader so
+# khop ten cot khong phan biet hoa/thuong va bo qua khoang trang/gach duoi.
+# Chi 3 cot BAT BUOC: ten cell, kinh do, vi do. Cac cot con lai thieu thi
+# de trong (NaN) va duoc ghi vao bao cao chat luong.
+_COLUMN_ALIASES = {
+    "cell_id": ["Tên trên hệ thống", "cell_name", "cell"],
+    "lon": ["Longtitude", "Longitude", "lon"],
+    "lat": ["Latitude", "lat"],
+    "pci": ["pci", "PhyCellID", "PhysicalCellId"],
+    "tac": ["tac"],
+    "lcrid": ["lcrid"],
+    "band": ["Băng tần", "band"],
+    "antenna_gain": ["Antenna gain", "ANTENNA_GAIN"],
+    "antenna_height_m": ["Antenna high", "ANTENNA_HIGH", "antenna_height"],
+    "mech_tilt_deg": ["Mechaincal tilt", "MECHANICAL_TILT", "mechanical_tilt"],
+    "elec_tilt_deg": ["Electrical tilt", "ELECTRICAL_TILT"],
+    "total_tilt_deg": ["Total tilt", "TOTAL_TILT"],
+    "azimuth_deg": ["azimuth", "AZIMUTH", "AZIMUTH_TEMP"],
+    "status": ["Trạng thái hoạt động", "status"],
 }
+_REQUIRED = ("cell_id", "lon", "lat")
+# Giu lai ten cu de code/test cu van import duoc.
+_COLUMN_MAP = {aliases[0]: internal for internal, aliases in _COLUMN_ALIASES.items()}
+
+
+def _norm(name) -> str:
+    return re.sub(r"[\s_]+", "", str(name)).casefold()
+
+
+def _resolve_columns(columns) -> dict:
+    """Tra ve {ten_noi_bo: ten_cot_trong_file} cho moi cot tim thay."""
+    by_norm = {}
+    for c in columns:
+        by_norm.setdefault(_norm(c), c)
+    found = {}
+    for internal, aliases in _COLUMN_ALIASES.items():
+        for a in aliases:
+            if _norm(a) in by_norm:
+                found[internal] = by_norm[_norm(a)]
+                break
+    return found
+
+
+def cell_config_quality_report(df: pd.DataFrame) -> pd.DataFrame:
+    """Bao cao chat luong file cell (A2): moi dong la mot loai van de, kem
+    so cell va vai vi du."""
+    rows = []
+
+    def add(name, mask):
+        mask = mask.fillna(False) if hasattr(mask, "fillna") else mask
+        ex = df.loc[mask, "cell_id"].astype(str).head(5).tolist()
+        rows.append({"van_de": name, "so_cell": int(mask.sum()), "vi_du": ", ".join(ex)})
+
+    add("Tên cell trùng (giữ dòng đầu tiên)", df["cell_id"].duplicated(keep="first"))
+    add("Thiếu tọa độ", df["site_x_m"].isna())
+    add("Thiếu azimuth", df["azimuth_deg"].isna())
+    add("Azimuth ngoài 0–360", ~df["azimuth_deg"].between(0, 360) & df["azimuth_deg"].notna())
+    if df["status"].notna().any():
+        add("Không ở trạng thái OnAir", ~df["status"].astype(str).str.casefold().eq("onair") & df["status"].notna())
+    missing_cols = df.attrs.get("missing_optional_columns", [])
+    rows.append({"van_de": "Cột không có trong file", "so_cell": len(missing_cols), "vi_du": ", ".join(missing_cols)})
+    return pd.DataFrame(rows)
 
 
 def load_cell_config_xlsx(path: str) -> pd.DataFrame:
     """Doc file cau hinh cell (.xlsx) thanh mot bang co TOA DO TRAM THAT
     (da chieu sang don vi met: ``site_x_m``/``site_y_m``) ben canh
     Kinh/Vi do goc va cac thuoc tinh ky thuat/lap dat khac.
+
+    Ho tro ca dinh dang cu (``pci``, ``azimuth``, ``Antenna gain``...) lan
+    dinh dang moi (``PhyCellID``, ``AZIMUTH``, ``ANTENNA_GAIN``...). Ten cell
+    trung lap chi giu dong dau tien. Bao cao chat luong: goi
+    ``cell_config_quality_report(df)``.
     """
     raw = pd.read_excel(path)
-    # Kiem tra sum: neu file xuat thieu bat ky cot nao trong danh sach
-    # mong doi, bao loi NGAY LAP TUC voi thong bao ro rang - tranh de loi
-    # KeyError kho hieu xay ra muon hon trong cac buoc xu ly tiep theo.
-    missing = set(_COLUMN_MAP) - set(raw.columns)
-    if missing:
-        raise ValueError(f"cell config file is missing expected columns: {sorted(missing)}")
+    found = _resolve_columns(raw.columns)
+    missing_required = [c for c in _REQUIRED if c not in found]
+    if missing_required:
+        raise ValueError(
+            "cell config file is missing expected columns: "
+            f"{[ _COLUMN_ALIASES[c][0] for c in missing_required]}"
+        )
 
-    df = raw[list(_COLUMN_MAP)].rename(columns=_COLUMN_MAP)
+    df = pd.DataFrame({internal: raw[src] for internal, src in found.items()})
+    missing_optional = [c for c in _COLUMN_ALIASES if c not in found]
+    for c in missing_optional:
+        df[c] = np.nan
+    df = df[list(_COLUMN_ALIASES)]
+    df["cell_id"] = df["cell_id"].astype(str).str.strip()
+    for c in ["lon", "lat", "pci", "antenna_gain", "antenna_height_m", "mech_tilt_deg",
+              "elec_tilt_deg", "total_tilt_deg", "azimuth_deg"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     df["site_id"] = df["cell_id"].map(_derive_site_id)
 
     # Chi chuyen doi toa do cho CAC DONG CO DU Kinh+Vi do (mot so cell co
@@ -82,7 +144,15 @@ def load_cell_config_xlsx(path: str) -> pd.DataFrame:
     df["site_x_m"] = x
     df["site_y_m"] = y
 
+    df.attrs["missing_optional_columns"] = [_COLUMN_ALIASES[c][0] for c in missing_optional]
+    # Bao cao duoc tinh tren bang TRUOC khi bo trung, roi moi bo trung.
+    df.attrs["quality_report"] = cell_config_quality_report(df)
+    report = df.attrs["quality_report"]
+    df = df.drop_duplicates(subset="cell_id", keep="first").reset_index(drop=True)
+    df.attrs["quality_report"] = report
     return df
+
+
 
 
 def attach_real_bearing(ue_reports: pd.DataFrame, cell_config: pd.DataFrame) -> pd.DataFrame:
