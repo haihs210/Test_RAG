@@ -85,7 +85,8 @@ def rule_based_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CFS
     #    giu ca dau (am = co lai, duong = mo rong) de rca.py dung phan
     #    biet nguyen nhan (Tilt/cong suat vs Overshoot), va gia tri tuyet
     #    doi (khong dau) de so sanh voi nguong canh bao.
-    radius_change_signed = (scalar["dist_p90"] - med["dist_p90"]) / med["dist_p90"].replace(0, np.nan)
+    denom = med["dist_p90"].clip(lower=cfg.radius_change_floor_m) if cfg.radius_change_floor_m > 0 else med["dist_p90"]
+    radius_change_signed = (scalar["dist_p90"] - med["dist_p90"]) / denom.replace(0, np.nan)
     radius_change = radius_change_signed.abs()
     # 3) Ty le sut giam so luong mau do - dau hieu dac trung cua su co mat
     #    song/mat nguon (outage): gan nhu khong con UE nao do duoc cell do.
@@ -311,6 +312,10 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
     metric = "rsrp_mean"
     out = pd.DataFrame(index=scalar.index, columns=["ewma_flag", "cusum_flag", "stl_flag"], dtype=bool)
     out[:] = False
+    # Diem so lien tuc (tri tuyet doi) de hieu chuan nguong tren du lieu that.
+    out["ts_ewma_z"] = np.nan
+    out["ts_cusum_abs"] = np.nan
+    out["ts_stl_z"] = np.nan
 
     # Xu ly tuan tu tung cell (vi EWMA/CUSUM can "trang thai" tich luy qua
     # tung ngay, khong the vector hoa don gian nhu cac buoc khac).
@@ -333,6 +338,9 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         ewma_flag = np.zeros(len(x), dtype=bool)
         cusum_flag = np.zeros(len(x), dtype=bool)
         stl_flag = np.zeros(len(x), dtype=bool)
+        ewma_z_arr = np.full(len(x), np.nan)
+        cusum_abs_arr = np.full(len(x), np.nan)
+        stl_z_arr = np.full(len(x), np.nan)
 
         prev_ewma = None
         for i in range(len(x)):
@@ -346,6 +354,7 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # z-score (so lan MAD) ---
                 z_ewma = (prev_ewma - med[i]) / mad_safe[i]
                 ewma_flag[i] = abs(z_ewma) > cfg.ewma_z_threshold
+                ewma_z_arr[i] = abs(z_ewma)
 
                 # --- CUSUM: tich luy do lech (dev) qua tung ngay, co tru
                 # di "slack" k de loc nhieu nho ---
@@ -358,6 +367,7 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # Canh bao khi mot trong hai tong luy ke vuot qua nguong
                 # quyet dinh h (ve mot trong hai huong).
                 cusum_flag[i] = (cusum_pos[i] > cfg.cusum_h) or (cusum_neg[i] < -cfg.cusum_h)
+                cusum_abs_arr[i] = max(cusum_pos[i], -cusum_neg[i])
 
                 # --- STL-lite: trung binh truot ngan han (stl_window ngay
                 # gan nhat, KHONG gom ngay hien tai) lam "xu huong", roi
@@ -368,6 +378,7 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                     trend = np.nanmean(x[start:i])
                     resid_z = (x[i] - trend) / mad_safe[i]
                     stl_flag[i] = abs(resid_z) > cfg.stl_z_threshold
+                    stl_z_arr[i] = abs(resid_z)
             else:
                 # Baseline chua hop le hoac MAD khong dung duoc: "dong
                 # bang" tong luy ke CUSUM (giu nguyen gia tri ngay truoc),
@@ -379,6 +390,9 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         out.loc[keys, "ewma_flag"] = ewma_flag
         out.loc[keys, "cusum_flag"] = cusum_flag
         out.loc[keys, "stl_flag"] = stl_flag
+        out.loc[keys, "ts_ewma_z"] = ewma_z_arr
+        out.loc[keys, "ts_cusum_abs"] = cusum_abs_arr
+        out.loc[keys, "ts_stl_z"] = stl_z_arr
 
     # ts_flag: chi can MOT trong 3 ky thuat con (EWMA/CUSUM/STL-lite) bao
     # dong la coi "nhom time-series" da bo phieu "co bien dong" - ket qua

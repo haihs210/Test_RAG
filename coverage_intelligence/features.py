@@ -199,6 +199,12 @@ def _mean_density_table(
     trung binh cua mot o chi co 1-2 mau KHONG dang tin bang o co 50 mau.
     """
     stats = _bin_stats_long(ue, bin_col, confidence_half_count, w_col, calls_col)
+    return _pivot_bin_stats(stats, bin_col, n_bins, prefix)
+
+
+def _pivot_bin_stats(stats: pd.DataFrame, bin_col: str, n_bins: int, prefix: str) -> pd.DataFrame:
+    """Bang thong ke dang dai (cell_id, date, bin, mean, density, count,
+    confidence[, calls]) -> bang rong ``{prefix}_{i}_{metric}``."""
     metrics = [("mean", np.nan), ("density", 0.0), ("count", 0), ("confidence", 0.0)]
     if "calls" in stats.columns:
         metrics.append(("calls", 0))
@@ -208,8 +214,7 @@ def _mean_density_table(
         wide = wide.reindex(columns=range(n_bins), fill_value=fill)
         wide.columns = [f"{prefix}_{i}_{metric}" for i in wide.columns]
         wide_tables.append(wide)
-    out = wide_tables[0].join(wide_tables[1:])
-    return out
+    return wide_tables[0].join(wide_tables[1:])
 
 
 def _weighted_quantiles(df: pd.DataFrame, value_col: str, w_col: str, qs) -> pd.DataFrame:

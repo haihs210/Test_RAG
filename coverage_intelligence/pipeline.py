@@ -101,6 +101,22 @@ class CoverageIntelligencePipeline:
 
         # ===== Buoc 1-2: Trich xuat dac trung + Coverage Fingerprint =====
         fp = compute_fingerprints(ue_reports, cfg)
+        return self.run_from_fingerprints(fp, cells, alarms, confirmed_incident_dates)
+
+    def run_from_fingerprints(
+        self,
+        fp,
+        cells: pd.DataFrame,
+        alarms: Optional[pd.DataFrame] = None,
+        confirmed_incident_dates: Optional[Dict[str, Set]] = None,
+    ) -> PipelineResult:
+        """Chay Buoc 3-6 tu ``FingerprintTable`` da tinh san - dung cho du
+        lieu that nhieu ngay (``aggregate.finalize`` / ``concat_fingerprints``),
+        khi khong the nap toan bo UE Report tho vao bo nho."""
+        cfg = self.cfg
+        alarms = alarms if alarms is not None else pd.DataFrame(
+            columns=["alarm_id", "cell_id", "alarm_type", "severity", "raised_at", "cleared_at"]
+        )
         scalar = fp.scalar.sort_index()
         direction = fp.direction.sort_index()
         ring_direction = fp.ring_direction.sort_index()
@@ -133,6 +149,12 @@ class CoverageIntelligencePipeline:
         ts_df = time_series_flags(scalar, eff_scalar, cfg)
         local_df = local_change_flags(ring_direction, eff_rd, cfg) if cfg.local_change else None
         detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df)
+        # Du lieu that: khong danh gia (cell, ngay) qua it cuoc goi.
+        detection["insufficient_data"] = False
+        if cfg.min_calls_for_detection is not None and "n_calls" in scalar.columns:
+            few = scalar["n_calls"].reindex(detection.index).fillna(0) < cfg.min_calls_for_detection
+            detection["insufficient_data"] = few
+            detection.loc[few, "is_anomaly"] = False
         # Ghi lai baseline dang dung la "own" hay "peer" cho tung dong - rca.py
         # dung thong tin nay de cham diem Overshoot (uu tien khi dang dung
         # baseline peer, dac trung cho tram moi chua co lich su rieng).

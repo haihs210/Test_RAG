@@ -107,6 +107,9 @@ class CFSCDConfig:
     # Canh bao neu ban kinh hieu dung (dist_p90) thay doi (tang hoac
     # giam) >= 30% so voi baseline.
     rule_radius_change_pct: float = 0.30    # rule-based: effective radius change
+    # San mau so (m) khi tinh ty le doi ban kinh: tranh ty le khong lo khi
+    # dist_p90 baseline chi vai met (cell it mau). 0 = khong san (cu).
+    radius_change_floor_m: float = 0.0
     # Canh bao kieu "mat song" (outage-style): so luong mau do (sample
     # count) sut giam >= 60% so voi baseline - dau hieu dac trung cua su
     # co mat nguon/mat song RRU.
@@ -174,6 +177,9 @@ class CFSCDConfig:
     # khong doi nen rule va time-series khong bat) khi CA HAI bo phat hien
     # hinh dang cung dong y.
     shape_votes: str = "shape"
+    # Khong danh gia (cell, ngay) co it hon so cuoc goi nay (can cot
+    # ``n_calls`` trong Fingerprint - du lieu that). None = khong chan.
+    min_calls_for_detection: Optional[int] = None
 
     # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
     # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh
@@ -268,6 +274,8 @@ def real_data_config(
         ssi_mode="detrended",
         local_change=True,
         shape_votes="separate",
+        min_calls_for_detection=30,
+        radius_change_floor_m=50.0,
     )
     params.update(overrides)
     return CFSCDConfig(**params)
