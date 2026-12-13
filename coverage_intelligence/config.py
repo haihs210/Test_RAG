@@ -13,7 +13,7 @@ logic.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 
 @dataclass
@@ -55,6 +55,25 @@ class CFSCDConfig:
     # (xem real_data_viz.py) va co the dung de loc bot cac o qua it mau
     # khi phan tich.
     confidence_half_count: float = 5.0
+
+    # ===== Tuy chon cho du lieu Mentor that (mac dinh = hanh vi cu) =====
+    # Luoi: "clip" (cu) don mau nam ngoai pham vi luoi vao o vien; "drop"
+    # bo mau do khoi Grid Feature (van tinh vao Ring/Direction).
+    grid_outside: str = "clip"
+    # True: Grid Feature luu dang THUA (moi o co du lieu la mot dong trong
+    # ``FingerprintTable.grid_long``) thay vi bang rong - can khi luoi min
+    # (o 50 m x pham vi 1.500 m = 3.600 o moi cell).
+    grid_sparse: bool = False
+    # B1 - trong so thoi gian: ten cot trong so (vi du ``weight_s``, so giay
+    # ma moi phep do dai dien). None = moi dong co trong so bang nhau (cu).
+    weight_col: Optional[str] = None
+    # Tran trong so (giay). None = lay phan vi ``weight_cap_quantile`` cua
+    # chinh du lieu dau vao (mac dinh p99), tranh de UE dung yen goi lau ap dao.
+    weight_cap_s: Optional[float] = None
+    weight_cap_quantile: float = 0.99
+    # B1 - do tin cay theo so CUOC GOI khac nhau trong o (cot ``calls_col``,
+    # vi du ``call_index``) thay vi so dong. None = dem theo dong (cu).
+    calls_col: Optional[str] = None
 
     # Nguong phan loai chat luong tin hieu (don vi dBm) dung cho Signal
     # Feature: mau co RSRP >= rsrp_good_dbm duoc tinh la "tot"; mau co
@@ -179,3 +198,36 @@ def real_data_ring_edges(
     edges = [round(i * fine_step_m, 6) for i in range(n_fine + 1)]
     edges += [float(e) for e in coarse_edges_m if e > fine_until_m]
     return edges
+
+
+def real_data_config(
+    fine_step_m: float = 50.0,
+    fine_until_m: float = 1500.0,
+    coarse_edges_m=(2000.0, 3000.0, 5000.0),
+    direction_step_deg: float = 30.0,
+    **overrides,
+) -> "CFSCDConfig":
+    """Cau hinh day du cho du lieu Mentor that.
+
+    * Ring: ``real_data_ring_edges`` (50 m toi 1.500 m, sau do 2/3/5 km).
+    * Grid: o vuong bang DUNG buoc ring (``fine_step_m``), pham vi
+      +/-``fine_until_m`` - doi ring thi luoi doi theo. Mau ngoai luoi bi bo
+      khoi Grid Feature, luu dang thua.
+    * Direction: ``360 / direction_step_deg`` sector.
+    * B1: trong so ``weight_s`` (tran p99), do tin cay theo ``call_index``.
+    """
+    n_dirs = int(round(360.0 / direction_step_deg))
+    if abs(n_dirs * direction_step_deg - 360.0) > 1e-6:
+        raise ValueError("direction_step_deg phai chia het 360")
+    params = dict(
+        ring_edges_m=real_data_ring_edges(fine_step_m, fine_until_m, coarse_edges_m),
+        n_direction_sectors=n_dirs,
+        grid_cell_m=fine_step_m,
+        grid_half_extent_m=fine_until_m,
+        grid_outside="drop",
+        grid_sparse=True,
+        weight_col="weight_s",
+        calls_col="call_index",
+    )
+    params.update(overrides)
+    return CFSCDConfig(**params)

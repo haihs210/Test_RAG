@@ -128,6 +128,100 @@ def _finalize(long: pd.DataFrame) -> pd.DataFrame:
     return out[OUTPUT_COLUMNS].reset_index(drop=True)
 
 
+KPI_RECORD_TYPES = ("CQI", "PUSCH SINR", "UL Pwr Restrict Rate", "DROP", "DISTANCE")
+KPI_COLUMNS = [
+    "call_index", "timestamp", "date", "record_type", "cell_id", "value0", "value1",
+    "weight", "ue_x_m", "ue_y_m", "location_profile", "is_static",
+]
+
+
+def _chunk_kpi(chunk: pd.DataFrame) -> pd.DataFrame:
+    """Ban tin KPI (CQI, PUSCH SINR, UL Pwr Restrict Rate, DROP, DISTANCE)
+    cua cell phuc vu (slot 0). ``weight`` cua cac ban tin nay la SO MAU da
+    gop (khong phai giay nhu POWER), ``value0`` la gia tri trung binh. Voi
+    DISTANCE, ``value0`` la ``Calibrated Distance_0`` (khoang cach theo TA da
+    hieu chinh, met) va ``value1`` la ``Raw Distance_0`` (boi so 78,12 m)."""
+    k = chunk[chunk["Record Type"].isin(KPI_RECORD_TYPES)]
+
+    def _col(name):
+        return k[name] if name in k.columns else pd.Series(np.nan, index=k.index)
+
+    out = pd.DataFrame({
+        "call_index": pd.to_numeric(_col("Call Index"), errors="coerce"),
+        "timestamp": pd.to_datetime(pd.to_numeric(_col("Timestamp"), errors="coerce"), unit="ms"),
+        "record_type": k["Record Type"],
+        "cell_id": _col("Sector Carrier_0"),
+        "value0": pd.to_numeric(_col("Value 0"), errors="coerce").astype("float32"),
+        "value1": pd.to_numeric(_col("Value 1"), errors="coerce").astype("float32"),
+        "weight": pd.to_numeric(_col("Weight"), errors="coerce").astype("float32"),
+        "ue_x_m": pd.to_numeric(_col("X"), errors="coerce").astype("float32"),
+        "ue_y_m": pd.to_numeric(_col("Y"), errors="coerce").astype("float32"),
+        "location_profile": _col("Location Profile"),
+        "is_static": pd.to_numeric(_col("Is Static"), errors="coerce").astype("float32"),
+    })
+    is_dist = (k["Record Type"] == "DISTANCE").to_numpy()
+    if is_dist.any():
+        out.loc[is_dist, "value0"] = pd.to_numeric(_col("Calibrated Distance_0"), errors="coerce").to_numpy("float32")[is_dist]
+        out.loc[is_dist, "value1"] = pd.to_numeric(_col("Raw Distance_0"), errors="coerce").to_numpy("float32")[is_dist]
+    out["date"] = out["timestamp"].dt.floor("D")
+    out = out.dropna(subset=["cell_id"])
+    for col in ["record_type", "cell_id", "location_profile"]:
+        out[col] = out[col].astype("category")
+    return out[KPI_COLUMNS]
+
+
+def read_mentor_log(
+    path: str,
+    chunksize: int = 250_000,
+    max_slots: int = 12,
+    with_kpi: bool = True,
+    progress: bool = False,
+) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
+    """Doc log Mentor MOT LAN, tra ve ``(power, kpi)``.
+
+    ``power`` giong ``read_mentor_power_log``. ``kpi`` (B6, None neu
+    ``with_kpi=False``) gom cac ban tin CQI, PUSCH SINR, UL Pwr Restrict Rate
+    va DROP cua cell phuc vu, kem toa do UE - dung de tinh dac trung uplink
+    va trai nghiem theo o.
+    """
+    wanted = set(_wanted_columns(max_slots)) | {"Value 1", "Calibrated Distance_0", "Raw Distance_0"}
+    reader = pd.read_csv(
+        path,
+        sep="\t",
+        usecols=lambda c: c in wanted,
+        dtype=str,
+        na_values=_NA_VALUES,
+        keep_default_na=False,
+        chunksize=chunksize,
+    )
+    parts, kparts = [], []
+    for n, chunk in enumerate(reader):
+        power = chunk[chunk["Record Type"] == "POWER"]
+        if len(power):
+            parts.append(_finalize(_chunk_to_long(power, max_slots)))
+        if with_kpi:
+            kp = _chunk_kpi(chunk)
+            if len(kp):
+                kparts.append(kp)
+        if progress:
+            print(f"      chunk {n + 1}: {sum(len(p) for p in parts):,} phep do", flush=True)
+    if parts:
+        out = pd.concat(parts, ignore_index=True)
+        for col in ["cell_id", "site_id", "technology", "report_type", "location_profile", "active_status"]:
+            out[col] = out[col].astype("category")
+    else:
+        out = pd.DataFrame(columns=OUTPUT_COLUMNS)
+    kpi = None
+    if with_kpi:
+        if kparts:
+            kpi = pd.concat(kparts, ignore_index=True)
+            for col in ["record_type", "cell_id", "location_profile"]:
+                kpi[col] = kpi[col].astype("category")
+        else:
+            kpi = pd.DataFrame(columns=KPI_COLUMNS)
+    return out, kpi
+
+
 def read_mentor_power_log(
     path: str,
     chunksize: int = 250_000,
@@ -143,30 +237,8 @@ def read_mentor_power_log(
     5,5 trieu phep do: khoang 1 GB RAM). Chua lam sach gi - dung
     ``clean_measurements`` de ap dung cac quy tac A3.
     """
-    wanted = set(_wanted_columns(max_slots))
-    reader = pd.read_csv(
-        path,
-        sep="\t",
-        usecols=lambda c: c in wanted,
-        dtype=str,
-        na_values=_NA_VALUES,
-        keep_default_na=False,
-        chunksize=chunksize,
-    )
-    parts = []
-    for n, chunk in enumerate(reader):
-        power = chunk[chunk["Record Type"] == "POWER"]
-        if len(power):
-            parts.append(_finalize(_chunk_to_long(power, max_slots)))
-        if progress:
-            print(f"      chunk {n + 1}: {sum(len(p) for p in parts):,} phep do", flush=True)
-    if not parts:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
-    # Gop cac khoi: union category de tranh bien category thanh object.
-    out = pd.concat(parts, ignore_index=True)
-    for col in ["cell_id", "site_id", "technology", "report_type", "location_profile", "active_status"]:
-        out[col] = out[col].astype("category")
-    return out
+    power, _ = read_mentor_log(path, chunksize=chunksize, max_slots=max_slots, with_kpi=False, progress=progress)
+    return power
 
 
 # --------------------------------------------------------------------------

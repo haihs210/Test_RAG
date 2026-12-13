@@ -53,18 +53,18 @@ def _ring_direction_matrix(row: pd.Series, cfg: CFSCDConfig, metric: str = "mean
     return mat
 
 
-def _grid_matrix(row: pd.Series, fp: FingerprintTable, metric: str = "mean") -> np.ndarray:
-    """Doi lai cac cot phang grid_{i}_{metric} cua MOT cell thanh ma tran
-    2 chieu (n_grid_x, n_grid_y), dung CHINH XAC cach ma hoa
-    grid_id = gx * n_grid_y + gy ma ``features.py._bin_ue_reports`` da
-    dung khi tao cac cot nay - phai dao nguoc (``divmod``) dung cong thuc
-    thi moi anh xa lai dung toa do (gx, gy) ban dau.
-    """
+def _grid_matrix(row: pd.Series, fp: FingerprintTable, metric: str = "mean", cell_id=None) -> np.ndarray:
+    """Doi Grid Feature cua MOT cell thanh ma tran 2 chieu (n_grid_x,
+    n_grid_y), theo cach ma hoa grid_id = gx * n_grid_y + gy cua
+    ``features.py``. Ho tro ca Grid dang thua (``fp.grid_long``) - khi do
+    can ``cell_id``."""
+    if fp.grid_long is not None and cell_id is not None:
+        return fp.grid_matrix(cell_id, metric)
     mat = np.full((fp.n_grid_x, fp.n_grid_y), np.nan)
     n_grid = fp.n_grid_x * fp.n_grid_y
     for i in range(n_grid):
         col = f"grid_{i}_{metric}"
-        if col in row.index:
+        if row is not None and col in row.index:
             gx, gy = divmod(i, fp.n_grid_y)
             mat[gx, gy] = row[col]
     return mat
@@ -242,13 +242,20 @@ def build_fingerprint_report(fp: FingerprintTable, cell_id: str, cfg: CFSCDConfi
     # nhat len dau, de nguoi doc thay ngay nhung vi tri "trong tam" cua
     # hoat dong UE truoc). ---
     lines.append("-- Grid Feature (o luoi Descartes co dinh, chi liet ke o co du lieu) --")
-    grid_row = fp.grid.loc[cell_id].iloc[0]
     n_grid = fp.n_grid_x * fp.n_grid_y
     grid_hits = []
-    for i in range(n_grid):
-        count = grid_row.get(f"grid_{i}_count", 0)
-        if count > 0:
-            grid_hits.append((i, grid_row.get(f"grid_{i}_mean", np.nan), int(count), grid_row.get(f"grid_{i}_confidence", 0.0)))
+    if fp.grid_long is not None:
+        g = fp.grid_long[fp.grid_long["cell_id"] == cell_id]
+        if len(g):
+            g = g[g["date"] == g["date"].iloc[0]]
+        for r in g.itertuples(index=False):
+            grid_hits.append((int(r.grid_id), r.mean, int(r.count), r.confidence))
+    else:
+        grid_row = fp.grid.loc[cell_id].iloc[0]
+        for i in range(n_grid):
+            count = grid_row.get(f"grid_{i}_count", 0)
+            if count > 0:
+                grid_hits.append((i, grid_row.get(f"grid_{i}_mean", np.nan), int(count), grid_row.get(f"grid_{i}_confidence", 0.0)))
     grid_hits.sort(key=lambda t: t[2], reverse=True)
     lines.append(f"  {len(grid_hits)}/{n_grid} o luoi co du lieu")
     for i, mean, count, conf in grid_hits:
@@ -275,7 +282,7 @@ def fig_cell_coverage_report(
     if cell_id not in fp.ring_direction.index.get_level_values("cell_id"):
         raise KeyError(f"{cell_id} has no fingerprint - was it in the UE Report table passed to compute_fingerprints?")
     rd_row = fp.ring_direction.loc[cell_id].iloc[0]
-    grid_row = fp.grid.loc[cell_id].iloc[0]
+    grid_row = None if fp.grid_long is not None else fp.grid.loc[cell_id].iloc[0]
     scalar_row = fp.scalar.loc[cell_id].iloc[0]
     n_samples = int(scalar_row["sample_count"])
 
@@ -359,9 +366,9 @@ def fig_cell_coverage_report(
         )
 
     # --- Panel 4: heatmap Grid Feature (o luoi Descartes co dinh) ---
-    grid_mean = _grid_matrix(grid_row, fp, "mean")
-    grid_count = _grid_matrix(grid_row, fp, "count")
-    grid_conf = _grid_matrix(grid_row, fp, "confidence")
+    grid_mean = _grid_matrix(grid_row, fp, "mean", cell_id)
+    grid_count = _grid_matrix(grid_row, fp, "count", cell_id)
+    grid_conf = _grid_matrix(grid_row, fp, "confidence", cell_id)
     gx_centers = _grid_axis_centers(cfg, fp.n_grid_x)
     gy_centers = _grid_axis_centers(cfg, fp.n_grid_y)
     fig.add_trace(

@@ -83,9 +83,22 @@ NR legs, SECONDARY with RSRQ <= -19.5 dB) and returns a per-rule report;
 geolocated onto (A4; default policy `cap`, 20 calls per (point, cell)).
 `loader_cell_config.load_cell_config_xlsx` resolves column names by alias
 (old and new export formats) and attaches `attrs["quality_report"]`.
-`config.real_data_ring_edges()` gives the real-data ring layout (50 m to
-1500 m, then 2/3/5 km). `azimuth_audit.py` is an analysis tool outside the
-7-step pipeline.
+`config.real_data_config()` builds the whole real-data config: rings 50 m to
+1500 m then 2/3/5 km, Grid cell = ring step over +/-1500 m stored sparse
+(`FingerprintTable.grid_long`, samples outside the grid dropped instead of
+clipped), time weights `weight_s` capped at p99 and bin confidence by
+distinct `call_index` (B1). All of these are opt-in `CFSCDConfig` fields
+whose defaults keep the synthetic path unchanged. `read_mentor_log` reads
+POWER plus KPI records (CQI, PUSCH SINR, UL Pwr Restrict Rate, DROP,
+DISTANCE) in one pass. `real_fingerprints.py` builds the `serving`
+(ACTIVE+SECONDARY), `serving_outdoor` and `radio` (+CANDIDATE) layers
+(B2/B4), physical features (B5: path-loss fit on TA distance - Mentor X/Y
+distance barely correlates with TA, r~0.06 pooled - serving direction vs
+declared azimuth, geolocation quality) and uplink/experience KPIs per cell
+and per ring x direction bin (B6). `scripts/eval_direction_resolution.py`
+compares direction sector widths by split-half noise and injected-drop
+detection. `azimuth_audit.py` is an analysis tool outside the 7-step
+pipeline.
 
 ### The 7-step pipeline (`pipeline.py` orchestrates all of it)
 
