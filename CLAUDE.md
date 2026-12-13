@@ -23,6 +23,9 @@ python scripts/run_demo.py --n-cells 120 --n-days 35 --samples-per-cell-day 1500
 python scripts/run_real_data_demo.py path/to/raw_mentor.txt.gz \
     --cell-config path/to/cell_config.xlsx --out out_real/
 
+# Real Mentor logs over many days -> full steps 1-6 (per-file cache, auto-calibrated thresholds)
+python scripts/run_real_multiday.py "logs/*.txt.gz" --cell-config cell_config.xlsx --out out_real_multiday/
+
 # Azimuth audit (serving direction vs declared azimuth) -> Excel
 python scripts/azimuth_audit.py path/to/raw_mentor.txt.gz --cell-config path/to/cell_config.xlsx \
     --out out_real/azimuth_audit.xlsx
@@ -100,6 +103,22 @@ compares direction sector widths by split-half noise and injected-drop
 detection. `azimuth_audit.py` is an analysis tool outside the 7-step
 pipeline.
 
+### Multi-day real data (`aggregate.py`, `calibration.py`)
+
+A full day of HCM logs is ~100M+ measurements, too big to hold at once, so
+`aggregate.partial_fingerprint` reduces each log file to additive stats
+(per-bin weight/RSRP sums, row and call counts, 1 dB RSRP and 5 m distance
+histograms); `merge` adds files, `finalize` produces a `FingerprintTable`
+identical to `compute_fingerprints` (dist_p90 within half a 5 m bin; calls
+spanning two files counted twice). `weight_cap_s` must be fixed across files.
+`CoverageIntelligencePipeline.run_from_fingerprints` runs steps 3-6 on it.
+`calibration.calibrate_thresholds` sets detector thresholds from the run's
+own score quantiles so each detector fires ~`target_rate` of cell-days,
+only ever tightening the configured values - synthetic-calibrated defaults
+flag a large share of real cell-days. `scripts/run_real_multiday.py` wires
+it together (cache keyed on file name/size/mtime + settings; hidden
+`--simulate-days-minutes` splits one log into pseudo-days for smoke tests).
+
 ### The 7-step pipeline (`pipeline.py` orchestrates all of it)
 
 1-2. `features.compute_fingerprints` bins UE Report rows into a
@@ -141,6 +160,9 @@ pipeline.
    only degrading = shadowing), then boosts matching causes with any
    corroborating Alarm and de-prioritizes per-cell causes when neighbor
    cells show correlated anomalies (`spatial_scope = "wide-area"`).
+   Causes are ranked on unclipped raw scores (`_score_patterns` returns them
+   under `"_raw"`); clipped scores tied at 1.0 used to hand overshoot alerts
+   to azimuth drift.
 6. `health_score.py` combines 5 weighted components into `chs` (0-100) and
    an Excellent/Good/Warning/Critical class, aggregatable up
    `cells[level_col]` (e.g. `province`) traffic-weighted.
