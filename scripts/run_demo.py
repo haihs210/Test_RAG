@@ -29,6 +29,14 @@ from coverage_intelligence.evaluation import KINDS, score  # noqa: E402
 from coverage_intelligence.synthetic import generate_demo_dataset  # noqa: E402
 
 
+# Ket qua danh gia 4 seed (scripts/eval_detection_variants.py), xem CLAUDE.md
+EVAL_NOTE = ("Đây là một bộ dữ liệu (1 seed). Đánh giá 4 seed, dữ liệu có trạm mới chiếm vùng và hiệu ứng cuối "
+             "tuần, cấu hình gốc → cải tiến C+D: che chắn 74% → 91%, tilt/công suất 56% → 86%, lệch azimuth "
+             "55% → 77%, trạm mới chiếm vùng 12% → 29% (RCA đúng 100%), báo động giả 0,1% → 0,0%. Riêng nhóm C "
+             "(không có D) báo động giả 5,5% vì nhầm cuối tuần là bất thường. Overshoot mô phỏng chỉ có 3 ngày dữ "
+             "liệu nên với xác nhận 2/3 ngày còn 67% số ngày.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--n-cells", type=int, default=200)
@@ -38,6 +46,8 @@ def main():
     parser.add_argument("--out", type=str, default="out")
     parser.add_argument("--improved", action="store_true",
                         help="Dung cau hinh phat hien cai tien (V5: SSI bo xu huong + cum cuc bo, bo phieu 2/4)")
+    parser.add_argument("--realistic", action="store_true",
+                        help="Them kich ban tram moi chiem vung (NEIGHBOR_CHANGE) va hieu ung cuoi tuan tren moi cell")
     parser.add_argument("--compare", action="store_true",
                         help="Chay them cau hinh goc tren cung du lieu va dua bang so sanh vao dashboard")
     args = parser.parse_args()
@@ -53,6 +63,8 @@ def main():
         n_days=args.n_days,
         base_samples_per_cell_day=args.samples_per_cell_day,
         seed=args.seed,
+        extra_kinds=("NEIGHBOR_CHANGE",) if args.realistic else (),
+        weekend_effect={"distance_scale": 1.15, "extra_loss_db": 2.0} if args.realistic else None,
     )
     print(f"      -> {len(ue_reports):,} UE Report rows, {len(cells)} cells, {len(alarms)} alarms "
           f"({time.time() - t0:.1f}s)")
@@ -67,7 +79,10 @@ def main():
     print("[2/3] Running the CF-SCD pipeline (feature extraction -> baseline -> "
           "detection -> RCA -> Coverage Health Score)...")
     t0 = time.time()
-    improved = dict(ssi_mode="detrended", local_change=True, shape_votes="separate")
+    # Nhom C (V5) + nhom D: baseline theo loai ngay, xac nhan 2 trong 3 ngay.
+    # (CHS "time_share" khong dung cho mo phong: muc RSRP tuyet doi khong thuc te.)
+    improved = dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
+                    baseline_day_type="weekday_weekend", persistence_days=2)
     pipeline = CoverageIntelligencePipeline(CFSCDConfig(**improved) if args.improved else CFSCDConfig())
     result = pipeline.run(ue_reports, cells, alarms)
     compare_html = ""
@@ -82,15 +97,16 @@ def main():
                             f"<td>{s_old[f'rca_{k}']:.0%}</td><td><b>{s_new[f'rca_{k}']:.0%}</b></td></tr>")
         rows.append(f"<tr><td>Báo động giả (cell-ngày bình thường)</td><td>{s_old['fpr']:.2%}</td>"
                     f"<td><b>{s_new['fpr']:.2%}</b></td><td></td><td></td></tr>")
+        rows.append(f"<tr><td>Báo động giả – riêng thứ 7, CN</td><td>{s_old['fpr_weekend']:.2%}</td>"
+                    f"<td><b>{s_new['fpr_weekend']:.2%}</b></td><td></td><td></td></tr>")
         compare_html = ("<section><h2>So sánh trước và sau cải tiến (cùng bộ dữ liệu, nhãn kịch bản thật)</h2>"
                         '<table class="alerts-table"><thead><tr><th>Kịch bản</th><th>Phát hiện – trước</th>'
                         "<th>Phát hiện – sau</th><th>RCA đúng – trước</th><th>RCA đúng – sau</th></tr></thead><tbody>"
                         + "".join(rows) + "</tbody></table>"
                         '<p style="font-size:12.5px;color:#616161">Phát hiện = tỷ lệ ngày sự cố có cảnh báo. '
                         "RCA đúng = tỷ lệ cảnh báo trong thời gian sự cố có nguyên nhân hàng đầu đúng kịch bản. "
-                        "“Trước” là cấu hình gốc; RCA đã sửa lỗi xếp hạng ở cả hai cột. Đây là một bộ dữ liệu (1 seed); "
-                        "đánh giá trên 4 seed (scripts/eval_detection_variants.py) cho kết quả ổn định hơn: lệch azimuth 28% → 50%, "
-                        "che chắn 70% → 88%, báo động giả ≈ 0,1%.</p></section>")
+                        "“Trước” là cấu hình gốc; RCA đã sửa lỗi xếp hạng ở cả hai cột. "
+                        + EVAL_NOTE + "</p></section>")
     print(f"      -> {len(result.alerts)} alerts on {result.fingerprints.scalar.index.get_level_values('cell_id').nunique()} cells "
           f"({time.time() - t0:.1f}s)")
 
@@ -101,9 +117,14 @@ def main():
     # ===== Buoc 3/3: Xuat dashboard HTML =====
     print("[3/3] Building HTML dashboard...")
     dash_path = os.path.join(args.out, "dashboard.html")
-    sub = ("CF-SCD – dữ liệu mô phỏng – chương trình đã cải tiến (SSI bỏ xu hướng, cụm suy giảm cục bộ, "
-           "bỏ phiếu 2/4, RCA mới)" if args.improved else "CF-SCD – dữ liệu mô phỏng (demo)")
+    sub = ("CF-SCD – dữ liệu mô phỏng – chương trình đã cải tiến (nhóm C: SSI bỏ xu hướng, cụm suy giảm cục bộ, "
+           "bỏ phiếu 2/4; nhóm D: baseline theo loại ngày, xác nhận 2/3 ngày, RCA mới)"
+           if args.improved else "CF-SCD – dữ liệu mô phỏng (demo)")
+    if args.realistic:
+        sub += " – có trạm mới chiếm vùng và hiệu ứng cuối tuần"
     build_dashboard(result, pipeline.cfg, dash_path, subtitle=sub, extra_sections_html=compare_html)
+    from coverage_intelligence.feedback import write_feedback_template
+    write_feedback_template(result.alerts, os.path.join(args.out, "phan_hoi_canh_bao.xlsx"))
     print(f"      -> dashboard written to {dash_path}")
 
     # In nhanh 10 canh bao NGHIEM TRONG NHAT (CHS thap nhat) ra man hinh

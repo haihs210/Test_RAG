@@ -29,7 +29,7 @@ CLASS_COLORS = {
 }
 
 
-def _kpi_cards_html(res: PipelineResult) -> str:
+def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
     """Sinh HTML cho hang the chi so (KPI card) o dau dashboard: CHS toan
     mang, so luong cell, so canh bao dang hoat dong, va so cell o tung
     muc phan hang (Excellent/Good/Warning/Critical) - tat ca tinh tren
@@ -47,6 +47,12 @@ def _kpi_cards_html(res: PipelineResult) -> str:
 
     cards = [
         ("CHS toàn mạng", f"{network_chs:.1f}", "#37474f"),
+    ]
+    if show_quality and "chs_quality" in latest:
+        wq = latest["sample_count"]
+        cards += [("Chất lượng hiện tại", f"{(latest['chs_quality'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f"),
+                  ("Ổn định / biến động", f"{(latest['chs_change'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f")]
+    cards += [
         ("Số cell", f"{n_cells}", "#37474f"),
         ("Cảnh báo (sau khởi động)", f"{n_alerts}", "#37474f"),
     ]
@@ -212,10 +218,13 @@ CAUSE_LABELS = {
     "TILT_POWER_DRIFT": "Sai lệch tilt/công suất",
     "AZIMUTH_DRIFT": "Lệch azimuth",
     "OVERSHOOT": "Overshoot (phủ quá xa)",
+    "NEIGHBOR_CHANGE": "Cell lân cận/trạm mới chiếm vùng",
+    "UL_INTERFERENCE": "Nhiễu uplink",
 }
 CAUSE_COLORS = {
     "OUTAGE": "#b71c1c", "SHADOWING": "#6a1b9a", "TILT_POWER_DRIFT": "#ef6c00",
-    "AZIMUTH_DRIFT": "#1565c0", "OVERSHOOT": "#00838f",
+    "AZIMUTH_DRIFT": "#1565c0", "OVERSHOOT": "#00838f", "NEIGHBOR_CHANGE": "#7cb342",
+    "UL_INTERFERENCE": "#5d4037",
 }
 CAUSE_ACTIONS = {
     "OUTAGE": "Kiểm tra nguồn, RRU, truyền dẫn tại trạm; xử lý khẩn cấp.",
@@ -223,6 +232,9 @@ CAUSE_ACTIONS = {
     "TILT_POWER_DRIFT": "Kiểm tra tilt (RET), công suất phát, VSWR/feeder; đối chiếu lịch thay đổi cấu hình.",
     "AZIMUTH_DRIFT": "Kiểm tra hướng anten thực tế và khai báo azimuth; nghi xoay anten hoặc đấu nhầm sector.",
     "OVERSHOOT": "Kiểm tra uptilt/công suất tăng ngoài kế hoạch; đánh giá nhiễu sang vùng cell lân cận.",
+    "NEIGHBOR_CHANGE": "Sóng của cell không yếu đi, vùng xa chuyển sang cell khác: kiểm tra trạm mới, CIO/handover/neighbor "
+                       "vừa thay đổi; nếu có chủ đích thì xác nhận làm chuẩn mới.",
+    "UL_INTERFERENCE": "Kiểm tra nhiễu uplink (RSSI/PUSCH interference), nguồn nhiễu ngoài, tham số p0/alpha.",
 }
 
 
@@ -309,6 +321,41 @@ def _priority_cells_html(res: PipelineResult, top_n: int = 20) -> str:
     return _table_html(view)
 
 
+def _chronic_cells_html(res: PipelineResult, cfg: CFSCDConfig, days: int = 7, threshold: float = 50.0,
+                        top_n: int = 20) -> str:
+    """D1: cell kem KINH NIEN - chat luong hien tai (chs_quality) thap trong
+    ``days`` ngay gan nhat, du khong co bien dong (khong co canh bao). Chi khi
+    ``chs_quality_mode="time_share"`` (du lieu that: muc RSRP tuyet doi co y
+    nghia; du lieu mo phong co muc RSRP khong thuc te)."""
+    if "chs_quality" not in res.chs or cfg.chs_quality_mode != "time_share":
+        return ""
+    c = res.chs.reset_index()
+    last = c["date"].max()
+    c = c[c["date"] > last - pd.Timedelta(days=days)]
+    g = c.groupby("cell_id").agg(q=("chs_quality", "mean"), ch=("chs_change", "mean"), n=("date", "size"))
+    for col, name in [("q_signal", "sig"), ("q_cqi", "cqi"), ("q_uplink", "ul"), ("q_drop", "drop")]:
+        if col in c:
+            g[name] = c.groupby("cell_id")[col].mean()
+    alerted = set(res.alerts["cell_id"]) if not res.alerts.empty else set()
+    g = g[(g["q"] < threshold) & (g["n"] >= min(3, days))].sort_values("q").head(top_n)
+    if g.empty:
+        return ""
+    view = pd.DataFrame({
+        "Cell": g.index, "Chất lượng hiện tại (TB)": g["q"].round(1), "Ổn định/biến động (TB)": g["ch"].round(1),
+        "Số ngày": g["n"].astype(int),
+        "Có cảnh báo biến động": ["Có" if x in alerted else "Không" for x in g.index],
+    })
+    labels = {"sig": "Tín hiệu", "cqi": "CQI", "ul": "Uplink", "drop": "Giữ cuộc gọi"}
+    for k, lab in labels.items():
+        if k in g:
+            view[lab] = g[k].round(0)
+    view["_color"] = CLASS_COLORS["Critical"]
+    return ("<section><h2>Cell kém kinh niên (chất lượng hiện tại thấp)</h2>"
+            f"<p style='font-size:13px'>Điểm <b>chất lượng hiện tại</b> trung bình {days} ngày gần nhất &lt; {threshold:.0f}. "
+            "Các cell này thường ổn định nên không phát sinh cảnh báo biến động, nhưng vẫn cần tối ưu.</p>"
+            f"<div class='scroll'>{_table_html(view.reset_index(drop=True))}</div></section>")
+
+
 def _fig_alerts_by_cause(res: PipelineResult) -> Optional[go.Figure]:
     if res.alerts.empty:
         return None
@@ -367,7 +414,7 @@ header p { margin: 0; opacity: 0.85; font-size: 13px; }
 main { max-width: 1280px; margin: 0 auto; padding: 24px 32px 60px; }
 section { background: white; border-radius: 10px; padding: 20px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
 h2 { font-size: 16px; color: #37474f; margin-top: 0; }
-.kpi-row { display: flex; gap: 16px; flex-wrap: wrap; }
+.kpi-row { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .kpi-card { flex: 1; min-width: 110px; text-align: center; padding: 14px 8px; background: #f5f5f5; border-radius: 8px; }
 .kpi-value { font-size: 26px; font-weight: 700; }
 .kpi-label { font-size: 12px; color: #616161; margin-top: 4px; }
@@ -488,11 +535,12 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
             peer_note = (f'<p class="note">* {n_peer}/{len(res.alerts)} cảnh báo được so với <b>nhóm peer</b> (cell cùng băng) '
                          "vì cell chưa đủ lịch sử riêng (thường là trạm mới) – đây là cách phát hiện overshoot ở trạm mới.</p>")
     sections = f"""
-  <section><h2>Tổng quan mạng</h2>{note_html}{_kpi_cards_html(res)}</section>
+  <section><h2>Tổng quan mạng</h2>{note_html}{_kpi_cards_html(res, cfg.chs_quality_mode == "time_share")}</section>
   <section><h2>Xu hướng Coverage Health Score</h2>{warm_note}{trend}</section>
   <section><h2>Phân bố CHS toàn mạng</h2>{hist}</section>
   <section><h2>Cảnh báo theo ngày và nguyên nhân</h2>{by_cause}{votes}</section>
   <section><h2>Cell cần ưu tiên xử lý</h2>{peer_note}{_priority_cells_html(res)}</section>
+  {_chronic_cells_html(full, cfg)}
   <section><h2>Danh sách cảnh báo (ưu tiên CHS thấp nhất)</h2><div class="scroll">{_alerts_table_html(res)}</div></section>
   {extra_sections_html}
   {example_html}"""

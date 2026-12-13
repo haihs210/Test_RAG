@@ -30,8 +30,9 @@ import plotly.graph_objects as go
 
 from .config import CFSCDConfig, real_data_config
 from .dashboard import CLASS_COLORS, _FigWriter, _table_html, page_html
+from .health_score import quality_score
 
-WEIGHTS = {"tin_hieu": 0.4, "cqi": 0.2, "uplink": 0.2, "giu_cuoc_goi": 0.2}
+WEIGHTS_Q = {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
 
 ISSUES = [
     # (ma, nhan, khuyen nghi)
@@ -55,19 +56,12 @@ ISSUE_ACTION = {k: a for k, _, a in ISSUES}
 def snapshot_scores(cs: pd.DataFrame, min_calls: int = 30) -> pd.DataFrame:
     """Diem chat luong (anh chup) + chan doan van de cho moi cell phuc vu."""
     d = cs[cs["serving_n_calls"] >= min_calls].copy()
-    good, poor = d["serving_pct_good"], d["serving_pct_poor"]
-    comp = pd.DataFrame(index=d.index)
-    comp["tin_hieu"] = 100 * (good + 0.5 * (1 - good - poor)).clip(0, 1)
-    comp["cqi"] = 100 * ((d["cqi_mean"] - 6) / 6).clip(0, 1)
-    comp["uplink"] = 100 * (1 - (d["ul_pwr_restrict_rate_mean"] / 0.4).clip(0, 1))
     drop = d["drop_per_100_calls"].where(d["serving_calls"] >= min_calls)
-    comp["giu_cuoc_goi"] = 100 * (1 - (drop / 6).clip(0, 1))
-    w = pd.Series(WEIGHTS)
-    avail = comp.notna()
-    wsum = avail.mul(w, axis=1).sum(axis=1)
-    d["diem"] = (comp.fillna(0).mul(w, axis=1).sum(axis=1) / wsum.where(wsum > 0)).round(1)
-    for c in comp:
-        d[f"diem_{c}"] = comp[c].round(1)
+    q = quality_score(d["serving_pct_good"], d["serving_pct_poor"], d["cqi_mean"],
+                      d["ul_pwr_restrict_rate_mean"], drop, WEIGHTS_Q)
+    d["diem"] = q["quality"].round(1)
+    for c, name in [("q_signal", "tin_hieu"), ("q_cqi", "cqi"), ("q_uplink", "uplink"), ("q_drop", "giu_cuoc_goi")]:
+        d[f"diem_{name}"] = q[c].round(1)
     d["hang"] = pd.cut(d["diem"], [-1, 50, 70, 85, 101], labels=["Critical", "Warning", "Good", "Excellent"],
                        right=False).astype(str)
 

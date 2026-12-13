@@ -107,14 +107,23 @@ def _chunk_to_long(chunk: pd.DataFrame, max_slots: int) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)
 
 
+# Timestamp cua Mentor la mili-giay UTC (log "11:59-13:00" co timestamp
+# 04:59-05:59). Doi ve gio dia phuong (Viet Nam UTC+7) de ngay va khung gio
+# dung theo gio Viet Nam (ngay bat dau luc 00:00 gio dia phuong).
+UTC_OFFSET_HOURS = 7.0
+
+
+def _to_local(ms) -> pd.Series:
+    return pd.to_datetime(pd.to_numeric(ms, errors="coerce"), unit="ms") + pd.Timedelta(hours=UTC_OFFSET_HOURS)
+
+
 def _finalize(long: pd.DataFrame) -> pd.DataFrame:
     """Ep kieu gon cho bang dai va them cac cot dan xuat."""
     out = long
     for col in ["rsrp_dbm", "ecio_db", "weight_s", "ue_x_m", "ue_y_m", "pci", "n_legs", "is_static"]:
         out[col] = pd.to_numeric(out[col], errors="coerce").astype("float32")
     out["call_index"] = pd.to_numeric(out["call_index"], errors="coerce").astype("Int64")
-    ts = pd.to_numeric(out["timestamp"], errors="coerce")
-    out["timestamp"] = pd.to_datetime(ts, unit="ms")
+    out["timestamp"] = _to_local(out["timestamp"])
     out["date"] = out["timestamp"].dt.floor("D")
     # Value 0 cua ban tin POWER la ma loai ban tin (2001, 2005, 2006...);
     # doc vao duoi dang so thuc ("2006.0") nen chuan hoa ve chuoi so nguyen.
@@ -148,7 +157,7 @@ def _chunk_kpi(chunk: pd.DataFrame) -> pd.DataFrame:
 
     out = pd.DataFrame({
         "call_index": pd.to_numeric(_col("Call Index"), errors="coerce"),
-        "timestamp": pd.to_datetime(pd.to_numeric(_col("Timestamp"), errors="coerce"), unit="ms"),
+        "timestamp": _to_local(_col("Timestamp")),
         "record_type": k["Record Type"],
         "cell_id": _col("Sector Carrier_0"),
         "value0": pd.to_numeric(_col("Value 0"), errors="coerce").astype("float32"),

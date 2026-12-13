@@ -21,9 +21,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
+import numpy as np
 import pandas as pd
 
-from .baseline import compute_baseline, find_outlier_dates, peer_group_baseline
+from .baseline import compute_baseline, find_outlier_dates, peer_group_baseline, same_type_history
 from .config import CFSCDConfig
 from .detection import (
     compute_ssi,
@@ -61,6 +62,52 @@ class PipelineResult:
         return aggregate_health_score(self.chs, self.fingerprints.scalar, self.cells, level_col)
 
 
+def _apply_special_and_persistence(detection: pd.DataFrame, cfg: CFSCDConfig) -> None:
+    """D3b/D3c (sua ``detection`` tai cho).
+
+    * ``is_anomaly_raw``: ket qua bo phieu truoc hai buoc nay.
+    * Ngay dac biet (``cfg.special_dates``): khong canh bao, tru mat song di
+      thang (``outage_bypass``).
+    * ``persistence_days`` = k > 1: chi canh bao khi co >= k ngay bat thuong
+      trong k+1 ngay co du lieu gan nhat (hom nay phai bat thuong; vd. k=2:
+      2 trong 3 ngay); mat song di thang khong can cho.
+      ``anomaly_run_days`` = so ngay bat thuong trong cua so do.
+    """
+    raw = detection["is_anomaly"].astype(bool)
+    detection["is_anomaly_raw"] = raw
+    bypass = detection["outage_bypass"].astype(bool) if "outage_bypass" in detection else pd.Series(False, index=detection.index)
+    dates = pd.DatetimeIndex(detection.index.get_level_values("date"))
+    special = pd.Series(False, index=detection.index)
+    if cfg.special_dates:
+        sp = {pd.Timestamp(x).normalize() for x in cfg.special_dates}
+        special[:] = [d.normalize() in sp for d in dates]
+    detection["special_day"] = special
+    eligible = raw & (~special | bypass)
+
+    # So ngay bat thuong trong cua so (persistence_days + 1) ngay co du lieu
+    # gan nhat (ke ca hom nay; cac ngay cach nhau <= 2 ngay lich) - cho phep
+    # bien dong chap chon (vd. 2 trong 3 ngay) van duoc xac nhan.
+    k = max(int(cfg.persistence_days), 1)
+    run = pd.Series(0, index=detection.index, dtype=int)
+    for _, sub in eligible.groupby(level=0):
+        d = pd.DatetimeIndex(sub.index.get_level_values("date"))
+        order = np.argsort(d.values)
+        vals = sub.to_numpy()[order]
+        dd = d.values[order]
+        r = np.zeros(len(vals), dtype=int)
+        for i in range(len(vals)):
+            if not vals[i]:
+                continue
+            cnt, j = 1, i
+            while j > 0 and (i - j) < k and (dd[j] - dd[j - 1]) <= np.timedelta64(2, "D"):
+                j -= 1
+                cnt += int(vals[j])
+            r[i] = cnt
+        run.loc[sub.index[order]] = r
+    detection["anomaly_run_days"] = run
+    detection["is_anomaly"] = eligible & ((run >= k) | bypass)
+
+
 class CoverageIntelligencePipeline:
     """Diem vao chinh cua ca he thong: khoi tao voi mot bo cau hinh
     (``CFSCDConfig``), sau do goi ``run()`` voi du lieu dau vao de thuc
@@ -76,6 +123,8 @@ class CoverageIntelligencePipeline:
         cells: pd.DataFrame,
         alarms: Optional[pd.DataFrame] = None,
         confirmed_incident_dates: Optional[Dict[str, Set]] = None,
+        cm_changes: Optional[pd.DataFrame] = None,
+        rebaseline_from: Optional[Dict[str, pd.Timestamp]] = None,
     ) -> PipelineResult:
         """Chay tron ven Buoc 1 den Buoc 6 tren mot bo du lieu dau vao.
 
@@ -101,7 +150,7 @@ class CoverageIntelligencePipeline:
 
         # ===== Buoc 1-2: Trich xuat dac trung + Coverage Fingerprint =====
         fp = compute_fingerprints(ue_reports, cfg)
-        return self.run_from_fingerprints(fp, cells, alarms, confirmed_incident_dates)
+        return self.run_from_fingerprints(fp, cells, alarms, confirmed_incident_dates, cm_changes, rebaseline_from)
 
     def run_from_fingerprints(
         self,
@@ -109,6 +158,8 @@ class CoverageIntelligencePipeline:
         cells: pd.DataFrame,
         alarms: Optional[pd.DataFrame] = None,
         confirmed_incident_dates: Optional[Dict[str, Set]] = None,
+        cm_changes: Optional[pd.DataFrame] = None,
+        rebaseline_from: Optional[Dict[str, pd.Timestamp]] = None,
     ) -> PipelineResult:
         """Chay Buoc 3-6 tu ``FingerprintTable`` da tinh san - dung cho du
         lieu that nhieu ngay (``aggregate.finalize`` / ``concat_fingerprints``),
@@ -129,6 +180,15 @@ class CoverageIntelligencePipeline:
         # KHONG duoc dung o cac buoc phat hien/phan tich nen khong can
         # tinh baseline). Sau do gop lai thanh baseline "hieu luc"
         # (EffectiveBaseline) - uu tien own, du phong peer khi can.
+        # D4: "thay doi co chu dich" (phan hoi buoc 7) - bo moi ngay TRUOC ngay
+        # thay doi khoi baseline cua cell do, de trang thai moi thanh chuan.
+        confirmed_incident_dates = {k: set(v) for k, v in (confirmed_incident_dates or {}).items()}
+        rebaseline_from = {str(k): pd.Timestamp(v).normalize() for k, v in (rebaseline_from or {}).items()}
+        if rebaseline_from:
+            all_dates = scalar.reset_index()[["cell_id", "date"]]
+            for cid, d_from in rebaseline_from.items():
+                old_days = all_dates.loc[(all_dates["cell_id"] == cid) & (all_dates["date"] < d_from), "date"]
+                confirmed_incident_dates.setdefault(cid, set()).update(old_days)
         excluded = find_outlier_dates(scalar, cfg, confirmed_incident_dates)
         own_scalar = compute_baseline(scalar, cfg, excluded)
         own_direction = compute_baseline(direction, cfg, excluded)
@@ -165,6 +225,33 @@ class CoverageIntelligencePipeline:
             few = scalar["n_calls"].reindex(detection.index).fillna(0) < cfg.min_calls_for_detection
             detection["insufficient_data"] = few
             detection.loc[few, "is_anomaly"] = False
+        # D3a: baseline theo loai ngay ma chua du ngay CUNG LOAI (vd. cuoi tuan
+        # dau tien) thi baseline rieng phai dung ngay khac loai -> de nham dao
+        # dong tuan la bat thuong: khong canh bao (tru mat song di thang).
+        detection["day_type_warmup"] = False
+        if cfg.baseline_day_type == "weekday_weekend":
+            need = min(cfg.min_baseline_days, cfg.baseline_min_same_type_days)
+            hist = same_type_history(detection.index, excluded, cfg)
+            own = (eff_scalar.source.reindex(detection.index) == "own").to_numpy()
+            warm = own & (hist.reindex(detection.index).to_numpy() < need)
+            detection["day_type_warmup"] = warm
+            bp = detection["outage_bypass"].astype(bool).to_numpy() if "outage_bypass" in detection else False
+            detection.loc[warm & ~bp, "is_anomaly"] = False
+        _apply_special_and_persistence(detection, cfg)
+        # Dang tich luy chuan moi sau "thay doi co chu dich": khong canh bao.
+        detection["rebaseline_warmup"] = False
+        if rebaseline_from:
+            cid = detection.index.get_level_values("cell_id").astype(str)
+            dts = detection.index.get_level_values("date")
+            start = pd.Series(cid).map(rebaseline_from).to_numpy()
+            has = ~pd.isna(start)
+            warm = np.zeros(len(detection), dtype=bool)
+            if has.any():
+                st = pd.to_datetime(start[has])
+                d_ = pd.DatetimeIndex(dts[has])
+                warm[has] = (d_ >= st) & (d_ < st + pd.Timedelta(days=cfg.min_baseline_days))
+            detection["rebaseline_warmup"] = warm
+            detection.loc[warm, "is_anomaly"] = False
         # Ghi lai baseline dang dung la "own" hay "peer" cho tung dong - rca.py
         # dung thong tin nay de cham diem Overshoot (uu tien khi dang dung
         # baseline peer, dac trung cho tram moi chua co lich su rieng).
@@ -175,7 +262,9 @@ class CoverageIntelligencePipeline:
         anomaly_lookup = detection["is_anomaly"].to_dict()
         alert_keys: List[tuple] = detection.index[detection["is_anomaly"]].tolist()
         rca_df = diagnose_alerts(
-            alert_keys, detection, scalar, direction, eff_direction, cells, alarms, neighbors, anomaly_lookup, cfg
+            alert_keys, detection, scalar, direction, eff_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
+            scalar_baseline=eff_scalar.median, cm_changes=cm_changes,
+            ring_direction=ring_direction, rd_baseline=eff_rd,
         )
 
         # ===== Buoc 6: Coverage Health Score =====

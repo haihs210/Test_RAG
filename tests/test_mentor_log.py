@@ -84,7 +84,8 @@ def test_read_power_log_long_format(sample_log):
     assert first["report_type"] == "2006"
     assert first["site_id"] == "4G-Q01136-HCM"
     assert first["location_profile"] == "Roads (Outdoor)"
-    assert m["timestamp"].min() == pd.Timestamp(1771650000000, unit="ms")
+    # gio dia phuong UTC+7: 05:00 UTC -> 12:00
+    assert m["timestamp"].min() == pd.Timestamp(1771650000000, unit="ms") + pd.Timedelta(hours=7)
     assert isinstance(m["cell_id"].dtype, pd.CategoricalDtype)
 
 

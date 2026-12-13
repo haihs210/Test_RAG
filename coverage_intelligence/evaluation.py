@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-KINDS = ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT", "OVERSHOOT"]
+KINDS = ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT", "OVERSHOOT", "NEIGHBOR_CHANGE"]
 
 
 def _in_arc(bearing, start, end):
@@ -40,6 +40,8 @@ def score(result, cells, scenarios, n_days, warmup=15):
         row[f"rca_{kind}"] = rca_ok / rca_n if rca_n else np.nan
     normal = det[~det.cell_id.isin(scen) & (det.day >= warmup)]
     row["fpr"] = float(normal["is_anomaly"].mean()) if len(normal) else np.nan
+    we = normal["date"].dt.dayofweek >= 5
+    row["fpr_weekend"] = float(normal.loc[we, "is_anomaly"].mean()) if we.any() else np.nan
     # Dinh vi che chan
     if "local_flag" in alerts.columns and not alerts.empty:
         hits, n = 0, 0

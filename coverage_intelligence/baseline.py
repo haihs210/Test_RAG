@@ -29,6 +29,74 @@ import pandas as pd
 from .config import CFSCDConfig
 
 
+def _day_type(dates) -> np.ndarray:
+    """0 = ngay thuong (T2-T6), 1 = cuoi tuan (T7, CN)."""
+    return (pd.DatetimeIndex(dates).dayofweek >= 5).astype(int)
+
+
+def _window_idx(dates: np.ndarray, i: int, excl_mask: np.ndarray, day_type: np.ndarray, cfg: CFSCDConfig,
+                allow_fallback: bool = True) -> np.ndarray:
+    """Chi so cac ngay lich su dung lam baseline cho ngay ``i``.
+
+    "all": ``baseline_window_days`` ngay co du lieu ngay truoc ``i``, bo ngay
+    bi loai. "weekday_weekend": cac ngay CUNG LOAI trong
+    ``baseline_lookback_days`` ngay lich gan nhat, lay toi da
+    ``baseline_window_days`` ngay moi nhat; khong du ``min_baseline_days``
+    ngay cung loai thi quay ve cach "all".
+    """
+    start = max(0, i - cfg.baseline_window_days)
+    idx = np.arange(start, i)
+    idx = idx[~excl_mask[idx]]
+    if cfg.baseline_day_type == "weekday_weekend":
+        d = pd.DatetimeIndex(dates)
+        cand = np.arange(0, i)
+        cand = cand[(~excl_mask[cand]) & (day_type[cand] == day_type[i])
+                    & ((d[i] - d[cand]).days <= cfg.baseline_lookback_days)]
+        cand = cand[-cfg.baseline_window_days:]
+        need = min(cfg.min_baseline_days, cfg.baseline_min_same_type_days)
+        if cand.shape[0] >= need:
+            return cand
+        if not allow_fallback:
+            # chua du ngay cung loai: khong danh gia (vd. tim ngay ngoai lai -
+            # neu so cuoi tuan voi ngay thuong se loai nham ca cuoi tuan)
+            return cand[:0]
+    return idx
+
+
+def _min_days(idx: np.ndarray, i: int, day_type: np.ndarray, cfg: CFSCDConfig) -> int:
+    """So ngay toi thieu cua cua so: cua so CUNG LOAI ngay chap nhan
+    ``baseline_min_same_type_days`` (cuoi tuan chi co 2 ngay/tuan)."""
+    if cfg.baseline_day_type == "weekday_weekend" and len(idx) and (day_type[idx] == day_type[i]).all():
+        return min(cfg.min_baseline_days, cfg.baseline_min_same_type_days)
+    return cfg.min_baseline_days
+
+
+def _special_mask(dates, cfg: CFSCDConfig) -> np.ndarray:
+    if not cfg.special_dates:
+        return np.zeros(len(dates), dtype=bool)
+    sp = {pd.Timestamp(x).normalize() for x in cfg.special_dates}
+    return np.array([pd.Timestamp(x).normalize() in sp for x in dates])
+
+
+def same_type_history(index: pd.MultiIndex, excluded_dates: Optional[Dict[str, Set]], cfg: CFSCDConfig) -> pd.Series:
+    """So ngay lich su CUNG LOAI (ngay thuong / cuoi tuan), khong bi loai,
+    trong ``baseline_lookback_days`` ngay truoc moi (cell, ngay)."""
+    excluded_dates = excluded_dates or {}
+    out = pd.Series(0, index=index, dtype=int)
+    df = pd.DataFrame(index=index).reset_index()
+    for cell_id, sub in df.groupby("cell_id"):
+        dates = pd.DatetimeIndex(sub["date"]).sort_values()
+        dt = _day_type(dates)
+        ex = np.array([d in excluded_dates.get(cell_id, set()) for d in dates.to_numpy()], dtype=bool) | _special_mask(dates, cfg)
+        cnt = np.zeros(len(dates), dtype=int)
+        for i in range(len(dates)):
+            prev = np.arange(i)
+            ok = (~ex[prev]) & (dt[prev] == dt[i]) & ((dates[i] - dates[prev]).days <= cfg.baseline_lookback_days)
+            cnt[i] = int(ok.sum())
+        out.loc[list(zip([cell_id] * len(dates), dates))] = cnt
+    return out
+
+
 @dataclass
 class BaselineResult:
     """Ket qua tinh baseline cho MOT bang dac trung (vi du: scalar, hoac
@@ -83,11 +151,16 @@ def find_outlier_dates(
         values = sub[key_column].to_numpy()
         dates = sub.index.to_numpy()
         cell_excluded = excluded.setdefault(cell_id, set())
+        # Ngay dac biet (le, Tet...) luon bi loai khoi baseline.
+        for d in np.asarray(dates)[_special_mask(dates, cfg)]:
+            cell_excluded.add(d)
+        day_type = _day_type(dates)
+        no_excl = _special_mask(dates, cfg)
         # Duyet tung ngay i, xet "cua so" cac ngay TRUOC ngay i (khong gom
-        # chinh ngay i) trong pham vi baseline_window_days gan nhat.
+        # chinh ngay i) trong pham vi baseline_window_days gan nhat (cung loai
+        # ngay neu baseline_day_type = "weekday_weekend").
         for i in range(len(dates)):
-            start = max(0, i - cfg.baseline_window_days)
-            window = values[start:i]
+            window = values[_window_idx(dates, i, no_excl, day_type, cfg, allow_fallback=False)]
             if window.shape[0] < cfg.min_baseline_days:
                 # Chua du ngay lich su (it nhat min_baseline_days) de danh
                 # gia - bo qua, khong ket luan ngay i la ngoai lai hay khong.
@@ -139,14 +212,15 @@ def compute_baseline(
         values = sub.to_numpy(dtype=float)  # ma tran (so_ngay x so_cot) cua rieng cell nay
         cell_excluded = excluded_dates.get(cell_id, set())
         # Mang boolean danh dau ngay nao cua cell nay nam trong danh sach bi loai.
-        excl_mask = np.array([d in cell_excluded for d in dates])
+        excl_mask = np.array([d in cell_excluded for d in dates], dtype=bool) | _special_mask(dates, cfg)
+        day_type = _day_type(dates)
 
         for i in range(len(dates)):
-            start = max(0, i - cfg.baseline_window_days)
-            idx = np.arange(start, i)         # cac chi so ngay TRUOC ngay i, trong pham vi cua so
-            idx = idx[~excl_mask[idx]]        # bo di cac ngay bi loai (ngoai lai/su co)
+            # cac ngay TRUOC ngay i trong cua so (cung loai ngay neu cau hinh),
+            # da bo ngay bi loai (ngoai lai/su co/ngay dac biet)
+            idx = _window_idx(dates, i, excl_mask, day_type, cfg)
             row_key = (cell_id, dates[i])
-            if idx.shape[0] < cfg.min_baseline_days:
+            if idx.shape[0] < _min_days(idx, i, day_type, cfg):
                 # Khong du ngay "sach" trong cua so -> khong tinh baseline
                 # cho ngay nay, valid_out giu nguyen gia tri mac dinh False.
                 continue

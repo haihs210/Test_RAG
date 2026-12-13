@@ -12,12 +12,20 @@ Cach dung:
     # them alarm (CSV: cell_id, alarm_type, raised_at, cleared_at):
     python scripts/run_real_multiday.py logs/*.gz --cell-config cell.xlsx --alarms alarms.csv
 
+    # nhom D: chi lay khung gio 17-21h moi ngay, ngay le, lich su thay doi
+    # cau hinh ENM (CSV: cell_id, changed_at, parameter[, old_value, new_value]),
+    # file phan hoi cua ky su tu lan chay truoc:
+    python scripts/run_real_multiday.py logs/*.gz --cell-config cell.xlsx --hours 17-21 \
+        --special-dates 2026-04-30 2026-05-01 --cm-changes cm.csv --feedback phan_hoi_canh_bao.xlsx
+
 Ket qua trong --out:
     alerts.csv / alerts.xlsx   - canh bao (sap xep CHS tang dan) kem vi tri cum suy giam
     detection_all.csv          - co phat hien cua moi (cell, ngay)
     chs.csv                    - Coverage Health Score moi (cell, ngay)
     fingerprint_daily_scalar.csv
     dashboard.html
+    phan_hoi_canh_bao.xlsx     - file phan hoi cho ky su (dien roi truyen vao --feedback lan sau)
+    thong_ke_phan_hoi.csv      - ty le bao dong gia / RCA dung theo nguyen nhan (neu co --feedback)
     run_summary.txt
 """
 
@@ -37,17 +45,30 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from coverage_intelligence.aggregate import PartialFingerprint, finalize, merge, partial_fingerprint  # noqa: E402
+from coverage_intelligence.aggregate import (  # noqa: E402
+    PartialFingerprint,
+    finalize,
+    merge,
+    partial_fingerprint,
+    partial_kpi,
+    partial_radio,
+)
 from coverage_intelligence.calibration import calibrate_thresholds  # noqa: E402
 from coverage_intelligence.config import real_data_config  # noqa: E402
 from coverage_intelligence.dashboard import build_dashboard  # noqa: E402
+from coverage_intelligence.feedback import (  # noqa: E402
+    feedback_effects,
+    feedback_summary,
+    read_feedback,
+    write_feedback_template,
+)
 from coverage_intelligence.loader_cell_config import attach_geometry, load_cell_config_xlsx  # noqa: E402
 from coverage_intelligence.mentor_log import (  # noqa: E402
     CleaningRules,
     HotspotRules,
     clean_measurements,
     limit_hotspots,
-    read_mentor_power_log,
+    read_mentor_log,
 )
 from coverage_intelligence.pipeline import CoverageIntelligencePipeline  # noqa: E402
 from coverage_intelligence.real_fingerprints import select_layer  # noqa: E402
@@ -83,18 +104,31 @@ def _cache_key(path: str, settings: dict) -> str:
 def process_file(path, cell_config, cfg, args, log):
     """Doc + lam sach + gioi han diem hut + hinh hoc + partial cho MOT file."""
     t0 = time.time()
-    m = read_mentor_power_log(path)
+    m, kpi = read_mentor_log(path, with_kpi=True)
+    if args.hours:
+        # D3: chi giu khung gio co dinh moi ngay (so sanh cung dieu kien su dung)
+        h0, h1 = args.hours
+        m = m[(m["timestamp"].dt.hour >= h0) & (m["timestamp"].dt.hour < h1)]
+        kpi = kpi[(kpi["timestamp"].dt.hour >= h0) & (kpi["timestamp"].dt.hour < h1)] if kpi is not None else None
     if args.simulate_days_minutes:
         # CHI DE KIEM THU: coi moi khoang N phut la mot "ngay" khac nhau.
         t_min = m["timestamp"].min()
-        k = ((m["timestamp"] - t_min).dt.total_seconds() // (60 * args.simulate_days_minutes)).astype(int)
-        m["date"] = m["date"] + pd.to_timedelta(k, unit="D")
+        for t in [m] + ([kpi] if kpi is not None else []):
+            k = ((t["timestamp"] - t_min).dt.total_seconds() // (60 * args.simulate_days_minutes)).astype(int)
+            t["date"] = t["date"] + pd.to_timedelta(k, unit="D")
+    if m.empty:
+        log(f"      {os.path.basename(path)}: khong con phep do nao (khung gio {args.hours})")
+        return None
     hours = max((m["timestamp"].max() - m["timestamp"].min()).total_seconds() / 3600.0, 1.0)
     m, rep = clean_measurements(m, CleaningRules())
     min_calls = int(math.ceil(args.hotspot_min_calls_per_hour * hours))
     m, _, hs = limit_hotspots(m, HotspotRules(min_calls=min_calls, max_calls_per_point_cell=args.hotspot_max_calls))
     ue = attach_geometry(select_layer(m, args.layer), cell_config)
     p = partial_fingerprint(ue, cfg)
+    if kpi is not None and len(kpi):
+        p.kpi = partial_kpi(kpi, m)
+    # Lop radio (phuc vu + ung vien): chi so tong, dung cho RCA (D2)
+    p.radio = partial_radio(select_layer(m, "radio"), cfg)
     log(f"      {os.path.basename(path)}: {len(m):,} phep do sau lam sach, {hours:.1f} gio, "
         f"diem hut >= {min_calls} cuoc goi: {hs['so_diem_hut']}; lop {args.layer}: {len(ue):,} phep do, "
         f"{ue['cell_id'].nunique()} cell, {sorted(ue['date'].dt.strftime('%Y-%m-%d').unique())} ({time.time() - t0:.0f} s)")
@@ -124,6 +158,16 @@ def main():
                     help="Tat tu hieu chuan nguong theo phan vi (mac dinh BAT, chi siet chat nguong)")
     ap.add_argument("--target-rate", type=float, default=0.02,
                     help="Ty le cell-ngay muc tieu moi bo phat hien duoc bat khi tu hieu chuan")
+    ap.add_argument("--hours", type=lambda v: tuple(int(x) for x in v.split("-")), default=None,
+                    help="Chi lay khung gio moi ngay, vd 17-21 (17h den truoc 21h)")
+    ap.add_argument("--special-dates", nargs="*", default=[],
+                    help="Ngay le/su kien (YYYY-MM-DD): khong dua vao baseline, khong canh bao")
+    ap.add_argument("--cm-changes", default=None,
+                    help="CSV lich su thay doi cau hinh: cell_id, changed_at, parameter[, old_value, new_value]")
+    ap.add_argument("--feedback", nargs="*", default=[], help="File phan hoi da dien tu cac lan chay truoc")
+    ap.add_argument("--no-day-type", action="store_true", help="Baseline khong tach ngay thuong/cuoi tuan")
+    ap.add_argument("--persistence-days", type=int, default=2,
+                    help="Canh bao khi bat thuong >= so ngay lien tiep nay (1 = canh bao ngay)")
     ap.add_argument("--simulate-days-minutes", type=float, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -141,10 +185,14 @@ def main():
         fine_step_m=args.ring_step, fine_until_m=args.ring_fine_until, direction_step_deg=args.direction_step,
         weight_cap_s=args.weight_cap, baseline_window_days=args.baseline_window_days,
         min_baseline_days=args.min_baseline_days, min_calls_for_detection=args.min_calls,
+        persistence_days=args.persistence_days,
+        baseline_day_type="all" if args.no_day_type else "weekday_weekend",
+        special_dates=frozenset(pd.Timestamp(d) for d in args.special_dates),
     )
     settings = {k: getattr(args, k) for k in ["layer", "ring_step", "ring_fine_until", "direction_step", "weight_cap",
-                                               "hotspot_min_calls_per_hour", "hotspot_max_calls", "simulate_days_minutes"]}
-    settings["version"] = 1
+                                               "hotspot_min_calls_per_hour", "hotspot_max_calls", "simulate_days_minutes",
+                                               "hours"]}
+    settings["version"] = 2  # 2: them KPI va lop radio vao partial
 
     log(f"[1/4] {len(paths)} file log; doc file cell {args.cell_config}")
     cell_config = load_cell_config_xlsx(args.cell_config)
@@ -156,6 +204,8 @@ def main():
             log(f"      {os.path.basename(path)}: dung cache")
             continue
         p = process_file(path, cell_config, cfg, args, log)
+        if p is None:
+            continue
         p.save(prefix)
         partials.append(p)
 
@@ -179,12 +229,23 @@ def main():
             alarms["alarm_id"] = np.arange(len(alarms))
         if "severity" not in alarms:
             alarms["severity"] = "NA"
-    res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms)
+    cm = None
+    if args.cm_changes:
+        cm = pd.read_csv(args.cm_changes)
+        log(f"      lich su thay doi cau hinh: {len(cm)} dong")
+    fb = read_feedback(args.feedback) if args.feedback else None
+    eff = feedback_effects(fb)
+    if fb is not None:
+        log(f"      phan hoi: {len(fb)} dot da xac minh; {len(eff.confirmed_incident_dates)} cell co su co bi loai "
+            f"khoi baseline; {len(eff.rebaseline_from)} cell lay chuan moi")
+    run_kw = dict(confirmed_incident_dates=eff.confirmed_incident_dates, cm_changes=cm,
+                  rebaseline_from=eff.rebaseline_from)
+    res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms, **run_kw)
     if not args.no_auto_calibrate:
         cfg, calib = calibrate_thresholds(res.detection, cfg, args.target_rate)
         calib.to_csv(os.path.join(args.out, "calibration_report.csv"), index=False, encoding="utf-8-sig")
         before = int(res.detection["is_anomaly"].sum())
-        res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms)
+        res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms, **run_kw)
         log(f"      tu hieu chuan nguong (muc tieu {args.target_rate:.0%} cell-ngay moi bo phat hien): "
             f"canh bao {before} -> {int(res.detection['is_anomaly'].sum())}")
         for _, r in calib.iterrows():
@@ -201,9 +262,14 @@ def main():
                             "spatial_scope", "votes", "rule_flag", "ssi", "ssi_flag", "local_flag", "ts_flag",
                             "rsrp_drop_db", "radius_change_pct", "sample_drop_pct", "local_n_bins", "local_drop_db",
                             "local_ring_start_m", "local_ring_end_m", "local_dir_start_deg", "local_dir_end_deg",
-                            "rsrp_mean", "sample_count", "dist_p90", "baseline_source", "band", "site_id"]
+                            "rsrp_mean", "sample_count", "dist_p90", "baseline_source", "band", "site_id",
+                            "chs_quality", "chs_change", "anomaly_run_days", "cm_changes", "new_neighbor_cells",
+                            "radio_sample_ratio"]
                 if c in alerts.columns]
         alerts[cols].to_excel(os.path.join(args.out, "alerts.xlsx"), index=False)
+    write_feedback_template(alerts, os.path.join(args.out, "phan_hoi_canh_bao.xlsx"), previous=fb)
+    if fb is not None and len(fb):
+        feedback_summary(fb).to_csv(os.path.join(args.out, "thong_ke_phan_hoi.csv"), index=False, encoding="utf-8-sig")
     try:
         build_dashboard(res, cfg, os.path.join(args.out, "dashboard.html"))
     except Exception as exc:  # dashboard la phu tro - khong de no lam hong ca lan chay

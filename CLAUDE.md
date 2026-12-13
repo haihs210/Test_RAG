@@ -184,6 +184,42 @@ default to ~50m rings pushed the synthetic false-positive-rate test from
 higher per-cell sample density (candidate-cell readings + geometric
 distance from real site coords).
 
+### Group D: real-data operation (opt-in, on in `real_data_config`)
+
+- Mentor timestamps are UTC ms; `mentor_log.UTC_OFFSET_HOURS = 7` converts
+  them to Vietnam local time, so `date` and `--hours` follow local days.
+- `baseline_day_type="weekday_weekend"`: `baseline._window_idx` builds each
+  day's baseline from same-type days (weekday vs Sat/Sun) within
+  `baseline_lookback_days`, needing `baseline_min_same_type_days`; outlier
+  detection skips days without enough same-type history (falling back to all
+  days there excluded whole weekends). In this mode EWMA/STL run on the
+  deviation from the day-type baseline. `special_dates` are excluded from
+  baselines and never alert (except outage bypass).
+- `persistence_days=k`: alert only with >= k anomalous days in the last k+1
+  data days (`pipeline._apply_special_and_persistence`; keeps
+  `is_anomaly_raw`, `anomaly_run_days`). Synthetic OVERSHOOT cells only have 3
+  days of data, so persistence drops them below the 3-alert cell metric.
+- CHS: `chs_quality_mode="time_share"` uses `health_score.quality_score`
+  (time share of good/poor RSRP + CQI + UL restrict + drop when the
+  fingerprint has KPI columns), shared with `snapshot_dashboard`. Outputs add
+  `chs_quality` (current absolute quality) and `chs_change` (other 4
+  components); the dashboard lists chronically poor cells by `chs_quality`.
+- RCA adds NEIGHBOR_CHANGE (serving area taken by a neighbour/new site:
+  density moves inward / samples drop while per ring x direction bin RSRP is
+  unchanged - `bin_abs_delta_db`, `mean_dist_shift`, `mass_shift`; radio-layer
+  sample ratio and cells first seen nearby in the last 10 days add evidence)
+  and UL_INTERFERENCE (KPI deltas vs baseline). `cm_changes` (cell_id,
+  changed_at, parameter, ...) boosts causes by parameter keyword (`CM_BOOST`).
+- Multi-day partials carry additive KPI (`partial_kpi`) and radio-layer
+  totals (`partial_radio`); cache version 2.
+- `feedback.py`: per-episode Excel for engineers (`write_feedback_template`),
+  read back with `read_feedback` -> `feedback_effects` (confirmed incidents
+  excluded from baseline; "intended change" re-baselines the cell from that
+  date and mutes it for `min_baseline_days`).
+- Synthetic: opt-in `extra_kinds=("NEIGHBOR_CHANGE",)` and `weekend_effect`
+  (`run_demo.py --realistic`, `eval_detection_variants.py --extra-kinds
+  NEIGHBOR_CHANGE --weekend-effect`); defaults keep the 5 original scenarios.
+
 ### Dashboards
 
 `dashboard.build_dashboard` renders a full pipeline run (steps 1-6). The first

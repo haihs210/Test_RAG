@@ -188,6 +188,30 @@ class CFSCDConfig:
     # dinh van bat (True) o moi cau hinh.
     peer_shape_votes: bool = True
 
+    # ===== Nhom D - van hanh tren du lieu that (mac dinh = hanh vi cu) =====
+    # D3a: "all" = baseline tu moi ngay truoc do (cu); "weekday_weekend" =
+    # chi so voi cac ngay CUNG LOAI (ngay thuong voi ngay thuong, T7/CN voi
+    # T7/CN) trong ``baseline_lookback_days`` ngay gan nhat; khong du
+    # ``min_baseline_days`` ngay cung loai thi dung moi ngay.
+    baseline_day_type: str = "all"
+    baseline_lookback_days: int = 49
+    # so ngay CUNG LOAI toi thieu (cuoi tuan chi 2 ngay/tuan nen thap hon
+    # min_baseline_days)
+    baseline_min_same_type_days: int = 3
+    # D3b: ngay dac biet (le, Tet, su kien dong nguoi): khong dua vao baseline
+    # va khong canh bao (tru mat song di thang). Tap cac pd.Timestamp ngay.
+    special_dates: frozenset = frozenset()
+    # D3c: canh bao chi khi bat thuong >= so ngay lien tiep nay (ngay co du
+    # lieu cua cell, cach nhau <= 2 ngay). 1 = tat. Mat song khong can cho.
+    persistence_days: int = 1
+    # D1: "mean" = thanh phan tin hieu cua CHS theo RSRP trung binh (cu);
+    # "time_share" = theo ty le thoi gian RSRP tot/kem, cong CQI, gioi han
+    # cong suat UL va drop neu Fingerprint co cac cot do (du lieu that).
+    chs_quality_mode: str = "mean"
+    chs_quality_weights: dict = field(
+        default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
+    )
+
     # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
     # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh
     # ty le tuong quan bat thuong (dung de phan biet su co cuc bo voi su
@@ -283,6 +307,11 @@ def real_data_config(
         shape_votes="separate",
         min_calls_for_detection=30,
         radius_change_floor_m=50.0,
+        # Nhom D: baseline theo loai ngay, xac nhan 2 ngay lien tiep, CHS
+        # chat luong theo ty le thoi gian + KPI.
+        baseline_day_type="weekday_weekend",
+        persistence_days=2,
+        chs_quality_mode="time_share",
     )
     params.update(overrides)
     return CFSCDConfig(**params)

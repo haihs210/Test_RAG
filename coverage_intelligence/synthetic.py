@@ -49,6 +49,7 @@ SCENARIO_TYPES = [
     "TILT_POWER_DRIFT",
     "AZIMUTH_DRIFT",
     "OVERSHOOT",
+    "NEIGHBOR_CHANGE",
     "NONE",
 ]
 
@@ -159,6 +160,7 @@ def pick_scenarios(
     rng: np.random.Generator,
     n_per_type: int = 3,
     start_day_range=(18, 24),
+    extra_kinds=(),
 ) -> List[ScenarioSpec]:
     """Chon ngau nhien (nhung co chu dich, dam bao DU CA 5 LOAI) mot so
     luong nho cell de "tiem" bat thuong vao, phuc vu minh hoa/kiem thu.
@@ -173,7 +175,7 @@ def pick_scenarios(
     pool = cells["cell_id"].tolist()
     rng.shuffle(pool)  # tron ngau nhien danh sach cell, roi lay lan luot tu dau - dam bao khong trung cell giua cac loai
     idx = 0
-    for kind in ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT"]:
+    for kind in ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT"] + list(extra_kinds):
         for _ in range(n_per_type):
             if idx >= len(pool):
                 break
@@ -190,6 +192,12 @@ def pick_scenarios(
                     extra_tilt_deg=float(rng.uniform(3, 7)),
                     power_drop_db=float(rng.uniform(2, 6)),
                 )
+            elif kind == "NEIGHBOR_CHANGE":
+                # Tram moi phat song ve phia center_bearing: UE o xa (> 45% ban
+                # kinh thiet ke) trong +/-half_width do chuyen sang tram moi voi
+                # xac suat take_prob; song cua cell khong doi (tuy chon, opt-in).
+                params = dict(center_bearing=float(rng.uniform(0, 360)), half_width=80.0,
+                              min_dist_frac=0.45, take_prob=0.9)
             elif kind == "AZIMUTH_DRIFT":
                 # drift_deg: do lech huong anten thuc te so voi cau hinh,
                 # co the lech sang trai (-1) hoac phai (+1), do lon 25-60 do.
@@ -286,6 +294,7 @@ def generate_ue_reports(
     n_days: int,
     base_samples_per_cell_day: int,
     rng: np.random.Generator,
+    weekend_effect: Optional[Dict] = None,
 ) -> pd.DataFrame:
     """Sinh bang UE Report (su kien do tin hieu) THEO KIEU VECTOR HOA
     (khong dung vong lap Python tren tung mau).
@@ -372,6 +381,15 @@ def generate_ue_reports(
     distance = rng.gamma(shape=1.6, scale=1.0, size=total_rows) * radius_scale
 
     extra_shadow_loss = np.zeros(total_rows)
+    keep = np.ones(total_rows, dtype=bool)
+
+    # Hieu ung cuoi tuan (tuy chon, de kiem thu baseline theo loai ngay):
+    # T7/CN UE o xa tram hon (``distance_scale``) va them suy hao trong nha
+    # (``extra_loss_db``) tren MOI cell - khong phai su co.
+    if weekend_effect:
+        is_we = pd.DatetimeIndex(dates.values[day_of]).dayofweek >= 5
+        distance[is_we] *= weekend_effect.get("distance_scale", 1.15)
+        extra_shadow_loss[is_we] += weekend_effect.get("extra_loss_db", 2.0)
 
     # --- Ap dung hieu ung cua tung kich ban bat thuong len CAC MAU thuoc
     # ve cell/ngay tuong ung (mask boolean chon dung tap mau can sua) ---
@@ -407,6 +425,13 @@ def generate_ue_reports(
             tilt_total[m] += spec.params["extra_tilt_deg"]
             tx_power[m] -= spec.params["power_drop_db"]
             distance[m] *= 0.75  # downtilt shrinks the effective footprint
+        elif spec.kind == "NEIGHBOR_CHANGE":
+            p_ = spec.params
+            delta = np.abs(_wrap_deg(bearing[m] - p_["center_bearing"]))
+            taken = (delta < p_["half_width"]) & (distance[m] > p_["min_dist_frac"] * design_radius[m])
+            taken &= rng.random(m.sum()) < p_["take_prob"]
+            idx_m = np.flatnonzero(m)
+            keep[idx_m[taken]] = False
         elif spec.kind == "AZIMUTH_DRIFT":
             # Huong anten THUC TE lech di so voi gia tri cau hinh (trong
             # bang `cells` goc van giu azimuth_deg CU - chi gia tri dung
@@ -452,7 +477,7 @@ def generate_ue_reports(
             "rsrp_dbm": np.clip(rsrp, -140.0, -44.0),
         }
     )
-    return df
+    return df[keep].reset_index(drop=True) if not keep.all() else df
 
 
 def generate_alarms(
@@ -506,6 +531,8 @@ def generate_demo_dataset(
     base_samples_per_cell_day: int = 800,
     start_date: str = "2026-06-01",
     seed: int = 42,
+    extra_kinds=(),
+    weekend_effect: Optional[Dict] = None,
 ):
     """Ham tien ich goi tat ca cac buoc tren theo dung thu tu: tao mang
     luoi cell -> chon kich ban bat thuong -> sinh UE Report -> sinh
@@ -514,7 +541,8 @@ def generate_demo_dataset(
     """
     rng = np.random.default_rng(seed)
     cells = make_cell_topology(n_cells, rng)
-    scenarios = pick_scenarios(cells, rng)
-    ue_reports = generate_ue_reports(cells, scenarios, start_date, n_days, base_samples_per_cell_day, rng)
+    scenarios = pick_scenarios(cells, rng, extra_kinds=extra_kinds)
+    ue_reports = generate_ue_reports(cells, scenarios, start_date, n_days, base_samples_per_cell_day, rng,
+                                     weekend_effect=weekend_effect)
     alarms = generate_alarms(cells, scenarios, start_date, n_days, rng)
     return cells, scenarios, ue_reports, alarms

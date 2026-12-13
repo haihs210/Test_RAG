@@ -41,15 +41,60 @@ class PartialFingerprint:
     rsrp_hist: pd.DataFrame   # cell_id, date, value, w
     dist_hist: pd.DataFrame   # cell_id, date, value, w
     dist_bin_m: float
+    # KPI cong don (tuy chon, D1): cell_id, date, cqi_w, cqi_wv, ulr_w, ulr_wv,
+    # sinr_w, sinr_wv, drop_count, serving_calls
+    kpi: Optional[pd.DataFrame] = None
+    # Lop radio (tuy chon, D2): cell_id, date, sample_count, w, wx - chi so tong
+    radio: Optional[pd.DataFrame] = None
 
     def save(self, path_prefix: str) -> None:
-        for name in ["scalar", "bins", "rsrp_hist", "dist_hist"]:
-            getattr(self, name).to_parquet(f"{path_prefix}.{name}.parquet", index=False)
+        for name in ["scalar", "bins", "rsrp_hist", "dist_hist", "kpi", "radio"]:
+            t = getattr(self, name)
+            if t is not None:
+                t.to_parquet(f"{path_prefix}.{name}.parquet", index=False)
 
     @staticmethod
     def load(path_prefix: str, dist_bin_m: float = 5.0) -> "PartialFingerprint":
+        import os
         parts = {n: pd.read_parquet(f"{path_prefix}.{n}.parquet") for n in ["scalar", "bins", "rsrp_hist", "dist_hist"]}
+        for n in ["kpi", "radio"]:
+            f = f"{path_prefix}.{n}.parquet"
+            parts[n] = pd.read_parquet(f) if os.path.exists(f) else None
         return PartialFingerprint(dist_bin_m=dist_bin_m, **parts)
+
+
+_KPI_COLS = {"CQI": "cqi", "UL Pwr Restrict Rate": "ulr", "PUSCH SINR": "sinr"}
+
+
+def partial_kpi(kpi: pd.DataFrame, power_clean: pd.DataFrame) -> pd.DataFrame:
+    """KPI cong don theo (cell, ngay): tong trong so va tong trong so x gia tri
+    cua CQI / ty le gioi han cong suat UL / PUSCH SINR, so drop, so cuoc goi
+    ma cell phuc vu (ACTIVE)."""
+    k = kpi.assign(cell_id=kpi["cell_id"].astype(str), record_type=kpi["record_type"].astype(str))
+    out = None
+    for rt, short in _KPI_COLS.items():
+        v = k[k["record_type"] == rt]
+        w = v["weight"].fillna(1.0).clip(lower=0.0).astype(float)
+        g = pd.DataFrame({"cell_id": v["cell_id"], "date": v["date"], f"{short}_w": w,
+                          f"{short}_wv": w * v["value0"].astype(float)}).groupby(_KEYS)[[f"{short}_w", f"{short}_wv"]].sum()
+        out = g if out is None else out.join(g, how="outer")
+    drops = k[k["record_type"] == "DROP"].groupby(_KEYS).size().rename("drop_count")
+    act = power_clean[power_clean["active_status"].astype(str) == "ACTIVE"]
+    calls = act.assign(cell_id=act["cell_id"].astype(str)).groupby(_KEYS)["call_index"].nunique().rename("serving_calls")
+    out = out.join(drops, how="outer").join(calls, how="outer").fillna(0.0)
+    return out.reset_index()
+
+
+def partial_radio(ue_radio: pd.DataFrame, cfg: CFSCDConfig) -> pd.DataFrame:
+    """Tong cua lop radio (phuc vu + ung vien) theo (cell, ngay): so phep do,
+    tong trong so, tong trong so x RSRP - dung o RCA de phan biet cell bi
+    cell lan can/tram moi "lay" vung phuc vu (lop radio van do duoc cell)."""
+    r = ue_radio.assign(cell_id=ue_radio["cell_id"].astype(str))
+    w = _weights(r, cfg)
+    df = pd.DataFrame({"cell_id": r["cell_id"].to_numpy(), "date": r["date"].to_numpy(), "w": w,
+                       "wx": w * r["rsrp_dbm"].astype(float).to_numpy()})
+    g = df.groupby(_KEYS)
+    return pd.DataFrame({"sample_count": g.size(), "w": g["w"].sum(), "wx": g["wx"].sum()}).reset_index()
 
 
 def _weights(ue: pd.DataFrame, cfg: CFSCDConfig) -> np.ndarray:
@@ -121,7 +166,12 @@ def merge(partials: Iterable[PartialFingerprint]) -> PartialFingerprint:
     bins = cat("bins").groupby(["table"] + _KEYS + ["bin"], as_index=False).sum(numeric_only=True)
     rh = cat("rsrp_hist").groupby(_KEYS + ["value"], as_index=False)["w"].sum()
     dh = cat("dist_hist").groupby(_KEYS + ["value"], as_index=False)["w"].sum()
-    return PartialFingerprint(sc, bins, rh, dh, partials[0].dist_bin_m)
+
+    def opt(name):
+        ts = [getattr(p, name) for p in partials if getattr(p, name) is not None]
+        return pd.concat(ts, ignore_index=True).groupby(_KEYS, as_index=False).sum(numeric_only=True) if ts else None
+
+    return PartialFingerprint(sc, bins, rh, dh, partials[0].dist_bin_m, kpi=opt("kpi"), radio=opt("radio"))
 
 
 def _hist_quantiles(h: pd.DataFrame, qs) -> pd.DataFrame:
@@ -151,6 +201,19 @@ def finalize(p: PartialFingerprint, cfg: CFSCDConfig) -> FingerprintTable:
     scalar["pct_poor"] = sc["wp"] / w
     scalar["dist_mean"] = sc["wd"] / w
     scalar["dist_p90"] = (_hist_quantiles(p.dist_hist, [0.9])[0.9] + 0.5) * p.dist_bin_m
+    if p.kpi is not None and len(p.kpi):
+        kp = p.kpi.assign(cell_id=p.kpi["cell_id"].astype(str)).set_index(_KEYS).reindex(scalar.index)
+        scalar["cqi_mean"] = kp["cqi_wv"] / kp["cqi_w"].where(kp["cqi_w"] > 0)
+        scalar["ul_pwr_restrict_rate_mean"] = kp["ulr_wv"] / kp["ulr_w"].where(kp["ulr_w"] > 0)
+        scalar["pusch_sinr_db_mean"] = kp["sinr_wv"] / kp["sinr_w"].where(kp["sinr_w"] > 0)
+        scalar["serving_calls"] = kp["serving_calls"]
+        scalar["drop_count"] = kp["drop_count"]
+        # it cuoc goi -> ty le drop khong on dinh: de trong
+        scalar["drop_per_100_calls"] = (100 * kp["drop_count"] / kp["serving_calls"]).where(kp["serving_calls"] >= 30)
+    if p.radio is not None and len(p.radio):
+        rd_ = p.radio.assign(cell_id=p.radio["cell_id"].astype(str)).set_index(_KEYS).reindex(scalar.index)
+        scalar["radio_sample_count"] = rd_["sample_count"]
+        scalar["radio_rsrp_mean"] = rd_["wx"] / rd_["w"].where(rd_["w"] > 0)
 
     n_rings = len(cfg.ring_edges_m)
     n_dirs = cfg.n_direction_sectors

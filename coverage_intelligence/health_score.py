@@ -26,9 +26,42 @@ CAUSE_SEVERITY = {
     "OUTAGE": 1.0,
     "TILT_POWER_DRIFT": 0.75,
     "AZIMUTH_DRIFT": 0.6,
+    "UL_INTERFERENCE": 0.6,
     "SHADOWING": 0.5,
+    "NEIGHBOR_CHANGE": 0.3,
     "OVERSHOOT": 0.35,
 }
+
+DEFAULT_QUALITY_WEIGHTS = {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
+
+
+def quality_score(pct_good, pct_poor, cqi=None, ul_restrict=None, drop_per_100=None, weights=None) -> pd.DataFrame:
+    """Diem chat luong TUYET DOI (0-100, 100 = tot nhat) - dung chung cho CHS
+    (``chs_quality_mode="time_share"``) va dashboard anh chup.
+
+    * tin hieu = ty le thoi gian RSRP tot + 1/2 ty le thoi gian trung binh;
+    * CQI: 6 -> 0 diem, 12 -> 100 diem;
+    * uplink: ty le gioi han cong suat UL 0 -> 100 diem, 40% -> 0 diem;
+    * giu cuoc goi: 0 drop/100 cuoc goi -> 100 diem, 6 -> 0 diem.
+    Thanh phan thieu (NaN/khong co) duoc bo va chia lai trong so.
+    """
+    w = dict(weights or DEFAULT_QUALITY_WEIGHTS)
+    good = pd.Series(pct_good, dtype=float)
+    idx = good.index
+    poor = pd.Series(pct_poor, index=idx, dtype=float)
+
+    def ser(v):
+        return pd.Series(np.nan, index=idx) if v is None else pd.Series(v, index=idx, dtype=float)
+
+    comp = pd.DataFrame(index=idx)
+    comp["q_signal"] = 100 * (good + 0.5 * (1 - good - poor)).clip(0, 1)
+    comp["q_cqi"] = 100 * ((ser(cqi) - 6) / 6).clip(0, 1)
+    comp["q_uplink"] = 100 * (1 - (ser(ul_restrict) / 0.4).clip(0, 1))
+    comp["q_drop"] = 100 * (1 - (ser(drop_per_100) / 6).clip(0, 1))
+    wv = pd.Series({"q_signal": w["signal"], "q_cqi": w["cqi"], "q_uplink": w["uplink"], "q_drop": w["drop"]})
+    wsum = comp.notna().mul(wv, axis=1).sum(axis=1)
+    comp["quality"] = comp.fillna(0).mul(wv, axis=1).sum(axis=1) / wsum.where(wsum > 0)
+    return comp
 
 
 def classify(chs: pd.Series, cfg: CFSCDConfig) -> pd.Series:
@@ -65,9 +98,20 @@ def compute_health_score(
     # Vi tri cua RSRP trung binh TRONG KHOANG [rsrp_poor_dbm, rsrp_good_dbm]:
     # RSRP <= nguong "kem" => 0 diem; RSRP >= nguong "tot" => 100 diem; o
     # giua thi noi suy tuyen tinh.
+    # Che do "time_share" (D1, du lieu that): diem chat luong tuyet doi theo
+    # ty le thoi gian RSRP tot/kem, cong CQI / gioi han UL / drop neu
+    # Fingerprint co cac cot KPI (xem ``quality_score``).
     span = cfg.rsrp_good_dbm - cfg.rsrp_poor_dbm
     signal_quality = ((scalar["rsrp_mean"] - cfg.rsrp_poor_dbm) / span).clip(0, 1)
-    out["signal_quality"] = signal_quality * 100
+    if cfg.chs_quality_mode == "time_share" and {"pct_good", "pct_poor"} <= set(scalar.columns):
+        q = quality_score(scalar["pct_good"], scalar["pct_poor"], scalar.get("cqi_mean"),
+                          scalar.get("ul_pwr_restrict_rate_mean"), scalar.get("drop_per_100_calls"),
+                          cfg.chs_quality_weights)
+        for c in ["q_signal", "q_cqi", "q_uplink", "q_drop"]:
+            out[c] = q[c]
+        out["signal_quality"] = q["quality"].fillna(signal_quality * 100)
+    else:
+        out["signal_quality"] = signal_quality * 100
 
     # --- Thanh phan 2: Do on dinh cua Coverage Fingerprint (fingerprint_stability) ---
     # Lay truc tiep tu Spatial Similarity Index (SSI, thang -1..1, cang
@@ -130,6 +174,14 @@ def compute_health_score(
         + w["impact"] * out["impact"]
     ).clip(0, 100)
     out["chs_class"] = classify(out["chs"], cfg)
+    # D1: tach hai mat cua CHS de cell kem KINH NIEN (on dinh nhung kem) cung
+    # hien len: chs_quality = chat luong hien tai (tuyet doi); chs_change =
+    # muc on dinh/bien dong (4 thanh phan con lai, chia lai trong so).
+    out["chs_quality"] = out["signal_quality"]
+    rest = {k: v for k, v in w.items() if k != "signal_quality"}
+    out["chs_change"] = sum(v * out[k] for k, v in rest.items()) / sum(rest.values())
+    out["chs_quality_class"] = classify(out["chs_quality"], cfg)
+    out["chs_change_class"] = classify(out["chs_change"], cfg)
     return out
 
 

@@ -41,6 +41,13 @@ VARIANTS = {
     "V6_V2_bo_phieu_2_tren_4": {"local_change": True, "shape_votes": "separate"},
     "V7_V5_khong_phieu_hinh_dang_khi_peer": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
                                              "peer_shape_votes": False},
+    # Nhom D
+    "V8_V5_xac_nhan_2_ngay": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                              "persistence_days": 2},
+    "V9_V5_baseline_loai_ngay": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                                 "baseline_day_type": "weekday_weekend"},
+    "V10_V8_va_V9": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                     "persistence_days": 2, "baseline_day_type": "weekday_weekend"},
 }
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -50,11 +57,16 @@ def main():
     p.add_argument("--samples", type=int, default=1500)
     p.add_argument("--variants", nargs="+", default=list(VARIANTS))
     p.add_argument("--out", default="out/detection_variants.csv")
+    p.add_argument("--extra-kinds", nargs="*", default=[], help="Kich ban them, vd NEIGHBOR_CHANGE")
+    p.add_argument("--weekend-effect", action="store_true",
+                   help="T7/CN UE xa tram hon 15%% va them 2 dB suy hao tren moi cell (khong phai su co)")
     args = p.parse_args()
     rows = []
     for seed in args.seeds:
         cells, scenarios, ue, alarms = generate_demo_dataset(
-            n_cells=args.n_cells, n_days=args.n_days, base_samples_per_cell_day=args.samples, seed=seed)
+            n_cells=args.n_cells, n_days=args.n_days, base_samples_per_cell_day=args.samples, seed=seed,
+            extra_kinds=tuple(args.extra_kinds),
+            weekend_effect={"distance_scale": 1.15, "extra_loss_db": 2.0} if args.weekend_effect else None)
         for name in args.variants:
             cfg = CFSCDConfig(**VARIANTS[name])
             res = CoverageIntelligencePipeline(cfg).run(ue, cells, alarms)

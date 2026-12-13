@@ -342,17 +342,23 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         cusum_abs_arr = np.full(len(x), np.nan)
         stl_z_arr = np.full(len(x), np.nan)
 
+        # Baseline theo loai ngay (D3a): muc "binh thuong" doi giua ngay
+        # thuong va cuoi tuan, nen EWMA/STL lam tren DO LECH so voi baseline
+        # cung loai ngay (x - med) thay vi tren x (tranh nham dao dong tuan).
+        dev_mode = cfg.baseline_day_type != "all"
+        e = np.where(valid, x - med, np.nan) if dev_mode else x
         prev_ewma = None
         for i in range(len(x)):
             # Cong thuc EWMA chuan: gia tri moi = alpha * du_lieu_hom_nay +
             # (1-alpha) * gia tri EWMA hom truoc. Ngay dau tien (prev_ewma
             # con None) thi khoi tao bang chinh du lieu hom do.
-            prev_ewma = x[i] if prev_ewma is None else cfg.ewma_alpha * x[i] + (1 - cfg.ewma_alpha) * prev_ewma
-            ewma[i] = prev_ewma
-            if valid[i] and not np.isnan(mad_safe[i]):
+            if not np.isnan(e[i]):
+                prev_ewma = e[i] if prev_ewma is None else cfg.ewma_alpha * e[i] + (1 - cfg.ewma_alpha) * prev_ewma
+            ewma[i] = np.nan if prev_ewma is None else prev_ewma
+            if valid[i] and not np.isnan(mad_safe[i]) and prev_ewma is not None:
                 # --- EWMA: so sanh gia tri EWMA voi baseline, quy doi ve
                 # z-score (so lan MAD) ---
-                z_ewma = (prev_ewma - med[i]) / mad_safe[i]
+                z_ewma = (prev_ewma - (0.0 if dev_mode else med[i])) / mad_safe[i]
                 ewma_flag[i] = abs(z_ewma) > cfg.ewma_z_threshold
                 ewma_z_arr[i] = abs(z_ewma)
 
@@ -375,8 +381,8 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # do co lon bat thuong khong ---
                 start = max(0, i - cfg.stl_window)
                 if i - start >= 3:  # can toi thieu 3 ngay de "xu huong" co y nghia thong ke
-                    trend = np.nanmean(x[start:i])
-                    resid_z = (x[i] - trend) / mad_safe[i]
+                    trend = np.nanmean(e[start:i]) if not np.all(np.isnan(e[start:i])) else 0.0
+                    resid_z = (e[i] - trend) / mad_safe[i]
                     stl_flag[i] = abs(resid_z) > cfg.stl_z_threshold
                     stl_z_arr[i] = abs(resid_z)
             else:
