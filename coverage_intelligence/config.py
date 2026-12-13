@@ -180,6 +180,13 @@ class CFSCDConfig:
     # Khong danh gia (cell, ngay) co it hon so cuoc goi nay (can cot
     # ``n_calls`` trong Fingerprint - du lieu that). None = khong chan.
     min_calls_for_detection: Optional[int] = None
+    # Khi (cell, ngay) dang dung baseline NHOM PEER (cell chua du lich su),
+    # co cho phieu HINH DANG (SSI, cum cuc bo) duoc tinh khong. So hinh dang
+    # vung phu cua mot cell voi trung vi cac cell KHAC HUONG la vo nghia, nen
+    # tat (False) tranh canh bao hang loat trong nhung ngay dau, NHUNG lam mat
+    # kha nang phat hien Overshoot o tram moi (mo phong: 100% -> 0%), nen mac
+    # dinh van bat (True) o moi cau hinh.
+    peer_shape_votes: bool = True
 
     # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
     # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh

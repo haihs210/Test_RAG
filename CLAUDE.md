@@ -184,6 +184,18 @@ default to ~50m rings pushed the synthetic false-positive-rate test from
 higher per-cell sample density (candidate-cell readings + geometric
 distance from real site coords).
 
+### Dashboards
+
+`dashboard.build_dashboard` renders a full pipeline run (steps 1-6). The first
+`min_baseline_days` of the period are a warm-up (old cells have no own
+baseline, only peer): shaded on charts and kept out of the priority/alert
+tables, except OVERSHOOT, which is meant to be caught via peer comparison.
+`peer_shape_votes=False` (drop shape votes under peer baseline) was tried and
+rejected: it kills OVERSHOOT detection (100% -> 0%). `snapshot_dashboard.py`
+(+ `scripts/build_real_dashboard.py`) renders a single real log without
+history: an absolute quality score (40% signal, 20% CQI, 20% UL restrict,
+20% drop) and rule-based issue tags, not CHS.
+
 ### Real-data visualization (`real_data_viz.py`)
 
 `fig_cell_coverage_report` builds a 3-panel per-cell figure sharing one

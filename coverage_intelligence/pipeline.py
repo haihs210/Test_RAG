@@ -149,6 +149,16 @@ class CoverageIntelligencePipeline:
         ts_df = time_series_flags(scalar, eff_scalar, cfg)
         local_df = local_change_flags(ring_direction, eff_rd, cfg) if cfg.local_change else None
         detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df)
+        if not cfg.peer_shape_votes:
+            # Baseline nhom peer: bo phieu hinh dang (SSI, cum cuc bo), chi giu
+            # phieu muc (quy tac, chuoi thoi gian).
+            peer = (eff_scalar.source.reindex(detection.index) == "peer").to_numpy()
+            shape_cols = [c for c in ["ssi_flag", "local_flag"] if c in detection]
+            shape_votes = detection[shape_cols].fillna(False).astype(int).sum(axis=1) if (
+                cfg.shape_votes == "separate" and "local_flag" in detection) else detection["shape_flag"].astype(int)
+            detection.loc[peer, "votes"] = detection.loc[peer, "votes"] - shape_votes[peer]
+            detection["is_anomaly"] = (detection["votes"] >= cfg.ensemble_votes_required) | detection.get(
+                "outage_bypass", False)
         # Du lieu that: khong danh gia (cell, ngay) qua it cuoc goi.
         detection["insufficient_data"] = False
         if cfg.min_calls_for_detection is not None and "n_calls" in scalar.columns:

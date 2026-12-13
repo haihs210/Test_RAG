@@ -24,7 +24,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from coverage_intelligence import CFSCDConfig, CoverageIntelligencePipeline  # noqa: E402
-from coverage_intelligence.dashboard import build_dashboard  # noqa: E402
+from coverage_intelligence.dashboard import CAUSE_LABELS, build_dashboard  # noqa: E402
+from coverage_intelligence.evaluation import KINDS, score  # noqa: E402
 from coverage_intelligence.synthetic import generate_demo_dataset  # noqa: E402
 
 
@@ -35,6 +36,10 @@ def main():
     parser.add_argument("--samples-per-cell-day", type=int, default=1500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=str, default="out")
+    parser.add_argument("--improved", action="store_true",
+                        help="Dung cau hinh phat hien cai tien (V5: SSI bo xu huong + cum cuc bo, bo phieu 2/4)")
+    parser.add_argument("--compare", action="store_true",
+                        help="Chay them cau hinh goc tren cung du lieu va dua bang so sanh vao dashboard")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -62,8 +67,30 @@ def main():
     print("[2/3] Running the CF-SCD pipeline (feature extraction -> baseline -> "
           "detection -> RCA -> Coverage Health Score)...")
     t0 = time.time()
-    pipeline = CoverageIntelligencePipeline(CFSCDConfig())
+    improved = dict(ssi_mode="detrended", local_change=True, shape_votes="separate")
+    pipeline = CoverageIntelligencePipeline(CFSCDConfig(**improved) if args.improved else CFSCDConfig())
     result = pipeline.run(ue_reports, cells, alarms)
+    compare_html = ""
+    if args.compare:
+        base = CoverageIntelligencePipeline(CFSCDConfig()).run(ue_reports, cells, alarms)
+        s_new, s_old = score(result, cells, scenarios, args.n_days), score(base, cells, scenarios, args.n_days)
+        rows = []
+        for k in KINDS:
+            if f"det_days_{k}" in s_new:
+                rows.append(f"<tr><td>{CAUSE_LABELS.get(k, k)}</td>"
+                            f"<td>{s_old[f'det_days_{k}']:.0%}</td><td><b>{s_new[f'det_days_{k}']:.0%}</b></td>"
+                            f"<td>{s_old[f'rca_{k}']:.0%}</td><td><b>{s_new[f'rca_{k}']:.0%}</b></td></tr>")
+        rows.append(f"<tr><td>Báo động giả (cell-ngày bình thường)</td><td>{s_old['fpr']:.2%}</td>"
+                    f"<td><b>{s_new['fpr']:.2%}</b></td><td></td><td></td></tr>")
+        compare_html = ("<section><h2>So sánh trước và sau cải tiến (cùng bộ dữ liệu, nhãn kịch bản thật)</h2>"
+                        '<table class="alerts-table"><thead><tr><th>Kịch bản</th><th>Phát hiện – trước</th>'
+                        "<th>Phát hiện – sau</th><th>RCA đúng – trước</th><th>RCA đúng – sau</th></tr></thead><tbody>"
+                        + "".join(rows) + "</tbody></table>"
+                        '<p style="font-size:12.5px;color:#616161">Phát hiện = tỷ lệ ngày sự cố có cảnh báo. '
+                        "RCA đúng = tỷ lệ cảnh báo trong thời gian sự cố có nguyên nhân hàng đầu đúng kịch bản. "
+                        "“Trước” là cấu hình gốc; RCA đã sửa lỗi xếp hạng ở cả hai cột. Đây là một bộ dữ liệu (1 seed); "
+                        "đánh giá trên 4 seed (scripts/eval_detection_variants.py) cho kết quả ổn định hơn: lệch azimuth 28% → 50%, "
+                        "che chắn 70% → 88%, báo động giả ≈ 0,1%.</p></section>")
     print(f"      -> {len(result.alerts)} alerts on {result.fingerprints.scalar.index.get_level_values('cell_id').nunique()} cells "
           f"({time.time() - t0:.1f}s)")
 
@@ -74,7 +101,9 @@ def main():
     # ===== Buoc 3/3: Xuat dashboard HTML =====
     print("[3/3] Building HTML dashboard...")
     dash_path = os.path.join(args.out, "dashboard.html")
-    build_dashboard(result, pipeline.cfg, dash_path)
+    sub = ("CF-SCD – dữ liệu mô phỏng – chương trình đã cải tiến (SSI bỏ xu hướng, cụm suy giảm cục bộ, "
+           "bỏ phiếu 2/4, RCA mới)" if args.improved else "CF-SCD – dữ liệu mô phỏng (demo)")
+    build_dashboard(result, pipeline.cfg, dash_path, subtitle=sub, extra_sections_html=compare_html)
     print(f"      -> dashboard written to {dash_path}")
 
     # In nhanh 10 canh bao NGHIEM TRONG NHAT (CHS thap nhat) ra man hinh

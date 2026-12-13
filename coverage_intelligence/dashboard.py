@@ -46,9 +46,9 @@ def _kpi_cards_html(res: PipelineResult) -> str:
     network_chs = (latest["chs"] * latest["sample_count"]).sum() / max(latest["sample_count"].sum(), 1)
 
     cards = [
-        ("Toan mang CHS", f"{network_chs:.1f}", "#37474f"),
-        ("So cell", f"{n_cells}", "#37474f"),
-        ("Canh bao dang hoat dong", f"{n_alerts}", "#37474f"),
+        ("CHS toàn mạng", f"{network_chs:.1f}", "#37474f"),
+        ("Số cell", f"{n_cells}", "#37474f"),
+        ("Cảnh báo (sau khởi động)", f"{n_alerts}", "#37474f"),
     ]
     for cls in ["Excellent", "Good", "Warning", "Critical"]:
         cards.append((cls, str(int(counts.get(cls, 0))), CLASS_COLORS[cls]))
@@ -74,8 +74,8 @@ def _fig_chs_trend(res: PipelineResult, level_col: str) -> go.Figure:
         sub = sub.sort_values("date")
         fig.add_trace(go.Scatter(x=sub["date"], y=sub["chs"], mode="lines+markers", name=str(level)))
     fig.update_layout(
-        title=f"Xu huong Coverage Health Score theo {level_col}",
-        xaxis_title="Ngay",
+        title=f"Xu hướng Coverage Health Score theo {level_col}",
+        xaxis_title="Ngày",
         yaxis_title="CHS (0-100)",
         template="plotly_white",
         height=420,
@@ -98,9 +98,9 @@ def _fig_chs_histogram(res: PipelineResult) -> go.Figure:
         fig.add_trace(go.Histogram(x=vals, name=cls, marker_color=color, opacity=0.85))
     fig.update_layout(
         barmode="stack",
-        title=f"Phan bo Coverage Health Score toan mang ({latest_date.date()})",
+        title=f"Phân bố Coverage Health Score toàn mạng ({latest_date.date()})",
         xaxis_title="CHS",
-        yaxis_title="So cell",
+        yaxis_title="Số cell",
         template="plotly_white",
         height=380,
     )
@@ -120,7 +120,7 @@ def _fig_cell_timeline(res: PipelineResult, cfg: CFSCDConfig, cell_id: str) -> O
 
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     fig.add_trace(
-        go.Scatter(x=sub.index, y=sub["rsrp_mean"], mode="lines+markers", name="RSRP trung binh thuc te", line=dict(color="#1565c0")),
+        go.Scatter(x=sub.index, y=sub["rsrp_mean"], mode="lines+markers", name="RSRP trung bình", line=dict(color="#1565c0")),
         secondary_y=False,
     )
     if chs_sub is not None:
@@ -129,11 +129,11 @@ def _fig_cell_timeline(res: PipelineResult, cfg: CFSCDConfig, cell_id: str) -> O
             secondary_y=True,
         )
     fig.update_layout(
-        title=f"Cell {cell_id}: RSRP trung binh va Coverage Health Score theo ngay",
+        title=f"Cell {cell_id}: RSRP trung bình và Coverage Health Score theo ngày",
         template="plotly_white",
         height=380,
     )
-    fig.update_yaxes(title_text="RSRP trung binh (dBm)", secondary_y=False)
+    fig.update_yaxes(title_text="RSRP trung bình (dBm)", secondary_y=False)
     fig.update_yaxes(title_text="CHS (0-100)", range=[0, 100], secondary_y=True)
     return fig
 
@@ -179,7 +179,7 @@ def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str
     dir_labels = [f"{int(i * 360 / cfg.n_direction_sectors)}" for i in range(cfg.n_direction_sectors)]
 
     fig = make_subplots(
-        rows=1, cols=2, subplot_titles=(f"Truoc ({before_date.date()})", f"Sau - nghi ngo {cause} ({alert_date.date()})")
+        rows=1, cols=2, subplot_titles=(f"Trước ({before_date.date()})", f"Ngày cảnh báo – nghi {cause} ({alert_date.date()})")
     )
     # Dung CHUNG mot thang mau (zmin/zmax tinh tu ca 2 ma tran) cho CA HAI
     # heatmap, de mau sac co the so sanh truc tiep giua "truoc" va "sau"
@@ -196,135 +196,306 @@ def _fig_fingerprint_heatmap(res: PipelineResult, cfg: CFSCDConfig, cell_id: str
         row=1, col=2,
     )
     fig.update_layout(
-        title=f"Cell {cell_id}: Coverage Fingerprint (Ring x Direction, RSRP trung binh dBm)",
+        title=f"Cell {cell_id}: Coverage Fingerprint (vòng × hướng, RSRP trung bình dBm)",
         coloraxis=dict(colorscale="RdYlGn", cmin=zmin, cmax=zmax, colorbar=dict(title="dBm")),
         template="plotly_white",
         height=420,
     )
-    fig.update_xaxes(title_text="Huong (do)")
-    fig.update_yaxes(title_text="Vong ban kinh")
+    fig.update_xaxes(title_text="Hướng (độ)")
+    fig.update_yaxes(title_text="Vòng bán kính")
     return fig
 
 
-def _alerts_table_html(res: PipelineResult, top_n: int = 30) -> str:
-    """Sinh HTML cho bang danh sach canh bao: lay ``top_n`` canh bao CO
-    CHS THAP NHAT (nghiem trong nhat), moi hang co mot vien mau ben trai
-    (border-left) theo mau phan hang CHS de de nhan dien nhanh bang mat
-    thuong khi luot qua danh sach.
-    """
+CAUSE_LABELS = {
+    "OUTAGE": "Mất sóng",
+    "SHADOWING": "Che chắn",
+    "TILT_POWER_DRIFT": "Sai lệch tilt/công suất",
+    "AZIMUTH_DRIFT": "Lệch azimuth",
+    "OVERSHOOT": "Overshoot (phủ quá xa)",
+}
+CAUSE_COLORS = {
+    "OUTAGE": "#b71c1c", "SHADOWING": "#6a1b9a", "TILT_POWER_DRIFT": "#ef6c00",
+    "AZIMUTH_DRIFT": "#1565c0", "OVERSHOOT": "#00838f",
+}
+CAUSE_ACTIONS = {
+    "OUTAGE": "Kiểm tra nguồn, RRU, truyền dẫn tại trạm; xử lý khẩn cấp.",
+    "SHADOWING": "Khảo sát vật cản mới (công trình, cây) theo hướng và khoảng cách của cụm suy giảm.",
+    "TILT_POWER_DRIFT": "Kiểm tra tilt (RET), công suất phát, VSWR/feeder; đối chiếu lịch thay đổi cấu hình.",
+    "AZIMUTH_DRIFT": "Kiểm tra hướng anten thực tế và khai báo azimuth; nghi xoay anten hoặc đấu nhầm sector.",
+    "OVERSHOOT": "Kiểm tra uptilt/công suất tăng ngoài kế hoạch; đánh giá nhiễu sang vùng cell lân cận.",
+}
+
+
+def _cause_label(c) -> str:
+    return CAUSE_LABELS.get(c, str(c)) if isinstance(c, str) else ""
+
+
+def _fmt_location(r) -> str:
+    """Vi tri cum suy giam cuc bo (neu co): '150-350 m, 60-120°, -9.8 dB'."""
+    if not r.get("local_flag", False) or pd.isna(r.get("local_ring_start_m", np.nan)):
+        return ""
+    end = r["local_ring_end_m"]
+    end_txt = "∞" if not np.isfinite(end) else f"{end:.0f}"
+    return (f'{r["local_ring_start_m"]:.0f}–{end_txt} m, '
+            f'{r["local_dir_start_deg"]:.0f}–{r["local_dir_end_deg"]:.0f}°, {r["local_drop_db"]:+.1f} dB')
+
+
+def _votes_txt(r) -> str:
+    parts = []
+    for col, lab in [("rule_flag", "Quy tắc"), ("ssi_flag", "SSI"), ("local_flag", "Cụm"), ("ts_flag", "Chuỗi TG")]:
+        if bool(r.get(col, False)):
+            parts.append(lab)
+    if bool(r.get("outage_bypass", False)):
+        parts.append("Mất mẫu")
+    return ", ".join(parts)
+
+
+def _table_html(df: pd.DataFrame, color_col: Optional[str] = None, colors: Optional[dict] = None) -> str:
+    header = "".join(f"<th>{c}</th>" for c in df.columns if c != "_color")
+    rows = []
+    for _, r in df.iterrows():
+        color = r.get("_color") if "_color" in df.columns else (colors or {}).get(r.get(color_col), "#ccc")
+        cells = "".join(f"<td>{'' if pd.isna(r[c]) else r[c]}</td>" for c in df.columns if c != "_color")
+        rows.append(f'<tr style="border-left:4px solid {color}">{cells}</tr>')
+    return f'<table class="alerts-table"><thead><tr>{header}</tr></thead><tbody>{"".join(rows)}</tbody></table>'
+
+
+def _alerts_table_html(res: PipelineResult, top_n: int = 40) -> str:
+    """Bang canh bao (CHS thap nhat truoc): nguyen nhan, cac bo phat hien da
+    bo phieu, VI TRI cum suy giam (khoang cach, huong, muc giam) va khuyen nghi."""
     if res.alerts.empty:
-        return "<p>Khong co canh bao nao.</p>"
-    cols = [
-        "date", "cell_id", "site_id", "province", "band", "chs", "chs_class",
-        "top_cause", "top_confidence", "spatial_scope", "recommendation",
-    ]
-    cols = [c for c in cols if c in res.alerts.columns]
-    view = res.alerts.sort_values("chs").head(top_n)[cols].copy()
-    if "date" in view:
-        view["date"] = pd.to_datetime(view["date"]).dt.strftime("%Y-%m-%d")
-    view["chs"] = view["chs"].round(1)
-    if "top_confidence" in view:
-        view["top_confidence"] = view["top_confidence"].round(2)
-
-    def row_html(r):
-        cls = r.get("chs_class", "")
-        color = CLASS_COLORS.get(cls, "#333")
-        cells = "".join(f"<td>{r[c]}</td>" for c in cols)
-        return f'<tr style="border-left:4px solid {color}">{cells}</tr>'
-
-    header = "".join(f"<th>{c}</th>" for c in cols)
-    body = "".join(row_html(r) for _, r in view.iterrows())
-    return f'<table class="alerts-table"><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table>'
+        return "<p>Không có cảnh báo nào.</p>"
+    a = res.alerts.sort_values("chs").head(top_n)
+    view = pd.DataFrame({
+        "Ngày": pd.to_datetime(a["date"]).dt.strftime("%Y-%m-%d"),
+        "Cell": a["cell_id"],
+        "Băng": a.get("band", ""),
+        "CHS": a["chs"].round(1),
+        "Hạng": a["chs_class"],
+        "Nguyên nhân": a["top_cause"].map(_cause_label) if "top_cause" in a else "",
+        "Tin cậy": a["top_confidence"].round(2) if "top_confidence" in a else "",
+        "Nguyên nhân 2": a["second_cause"].map(_cause_label) if "second_cause" in a else "",
+        "Phạm vi": a["spatial_scope"].map({"localized": "Riêng cell", "wide-area": "Diện rộng"}) if "spatial_scope" in a else "",
+        "So với": a["baseline_source"].map({"own": "Lịch sử cell", "peer": "Nhóm peer*"}) if "baseline_source" in a else "",
+        "Bộ phát hiện": a.apply(_votes_txt, axis=1),
+        "Vị trí suy giảm": a.apply(_fmt_location, axis=1),
+        "Khuyến nghị": a["top_cause"].map(CAUSE_ACTIONS) if "top_cause" in a else "",
+    })
+    view["_color"] = a["chs_class"].map(CLASS_COLORS).fillna("#999").to_numpy()
+    return _table_html(view)
 
 
-# CSS noi tuyen (inline) cho toan bo trang dashboard - khong dung file CSS
-# rieng de dam bao output la MOT FILE HTML DUY NHAT, doc lap (co the mo
-# truc tiep tren trinh duyet ma khong can may chu/file di kem nao khac).
+def _priority_cells_html(res: PipelineResult, top_n: int = 20) -> str:
+    """Cell can uu tien xu ly: gop canh bao theo cell."""
+    if res.alerts.empty:
+        return "<p>Không có cảnh báo nào.</p>"
+    a = res.alerts.copy()
+    a["date"] = pd.to_datetime(a["date"])
+    g = a.sort_values("date").groupby("cell_id")
+    view = pd.DataFrame({
+        "Số ngày cảnh báo": g.size(),
+        "CHS thấp nhất": g["chs"].min().round(1),
+        "Nguyên nhân chính": g["top_cause"].agg(lambda s: _cause_label(s.value_counts().idxmax())),
+        "Lần đầu": g["date"].min().dt.strftime("%Y-%m-%d"),
+        "Gần nhất": g["date"].max().dt.strftime("%Y-%m-%d"),
+        "Vị trí suy giảm (gần nhất)": g.apply(lambda x: next((t for t in x.iloc[::-1].apply(_fmt_location, axis=1) if t), "")),
+        "So với": g["baseline_source"].agg(lambda s: "Nhóm peer*" if (s == "peer").all() else (
+            "Lịch sử cell" if (s == "own").all() else "Cả hai")) if "baseline_source" in a else "",
+    })
+    view = view.sort_values(["CHS thấp nhất", "Số ngày cảnh báo"], ascending=[True, False]).head(top_n)
+    view = view.reset_index().rename(columns={"cell_id": "Cell"})
+    view["_color"] = view["CHS thấp nhất"].map(
+        lambda v: CLASS_COLORS["Critical"] if v < 50 else CLASS_COLORS["Warning"] if v < 70 else CLASS_COLORS["Good"])
+    return _table_html(view)
+
+
+def _fig_alerts_by_cause(res: PipelineResult) -> Optional[go.Figure]:
+    if res.alerts.empty:
+        return None
+    a = res.alerts.copy()
+    a["date"] = pd.to_datetime(a["date"])
+    t = a.groupby(["date", "top_cause"]).size().unstack(fill_value=0)
+    fig = go.Figure()
+    for c in t.columns:
+        fig.add_trace(go.Bar(x=t.index, y=t[c], name=_cause_label(c), marker_color=CAUSE_COLORS.get(c)))
+    fig.update_layout(barmode="stack", template="plotly_white", height=360,
+                      title="Số cảnh báo theo ngày và nguyên nhân chẩn đoán",
+                      xaxis_title="Ngày", yaxis_title="Số cảnh báo", legend_title="Nguyên nhân")
+    return fig
+
+
+def _fig_detector_votes(res: PipelineResult) -> Optional[go.Figure]:
+    if res.alerts.empty:
+        return None
+    a = res.alerts
+    labels, vals = [], []
+    for col, lab in [("rule_flag", "Quy tắc (RSRP/bán kính/số mẫu)"), ("ssi_flag", "SSI (hình dạng)"),
+                     ("local_flag", "Cụm suy giảm cục bộ"), ("ts_flag", "Chuỗi thời gian (EWMA/CUSUM/STL)")]:
+        if col in a:
+            labels.append(lab)
+            vals.append(int(a[col].fillna(False).astype(bool).sum()))
+    fig = go.Figure(go.Bar(x=vals, y=labels, orientation="h", marker_color="#546e7a",
+                           text=[f"{v} ({v / len(a):.0%})" for v in vals], textposition="auto"))
+    fig.update_layout(template="plotly_white", height=300, title="Bộ phát hiện đã bỏ phiếu trong các cảnh báo",
+                      xaxis_title="Số cảnh báo", margin=dict(l=260))
+    return fig
+
+
+def _cluster_shape(row, cfg, xref, yref):
+    """Khung chu nhat danh dau cum suy giam tren heatmap Ring x Direction."""
+    if not bool(row.get("local_flag", False)) or pd.isna(row.get("local_ring_start_m", np.nan)):
+        return None
+    edges = list(cfg.ring_edges_m)
+    r0 = edges.index(row["local_ring_start_m"]) if row["local_ring_start_m"] in edges else None
+    r1 = (edges.index(row["local_ring_end_m"]) - 1) if row["local_ring_end_m"] in edges else len(edges) - 1
+    if r0 is None:
+        return None
+    sector = 360.0 / cfg.n_direction_sectors
+    d0 = int(round(row["local_dir_start_deg"] / sector))
+    d1 = int(round(row["local_dir_end_deg"] / sector)) - 1
+    if d1 < d0:  # cum vat qua huong Bac: danh dau den het truc
+        d1 = cfg.n_direction_sectors - 1
+    return dict(type="rect", xref=xref, yref=yref, x0=d0 - 0.5, x1=d1 + 0.5, y0=r0 - 0.5, y1=r1 + 0.5,
+                line=dict(color="black", width=3))
+
+
 _PAGE_CSS = """
 body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 0; background: #fafafa; color: #212121; }
 header { background: #0d47a1; color: white; padding: 20px 32px; }
 header h1 { margin: 0 0 4px 0; font-size: 22px; }
 header p { margin: 0; opacity: 0.85; font-size: 13px; }
-main { max-width: 1180px; margin: 0 auto; padding: 24px 32px 60px; }
+main { max-width: 1280px; margin: 0 auto; padding: 24px 32px 60px; }
 section { background: white; border-radius: 10px; padding: 20px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
 h2 { font-size: 16px; color: #37474f; margin-top: 0; }
 .kpi-row { display: flex; gap: 16px; flex-wrap: wrap; }
 .kpi-card { flex: 1; min-width: 110px; text-align: center; padding: 14px 8px; background: #f5f5f5; border-radius: 8px; }
 .kpi-value { font-size: 26px; font-weight: 700; }
 .kpi-label { font-size: 12px; color: #616161; margin-top: 4px; }
+.note { background: #fff8e1; border-left: 4px solid #f9a825; padding: 10px 14px; font-size: 13px; margin: 0 0 16px 0; }
+.scroll { max-height: 560px; overflow-y: auto; }
 table.alerts-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 table.alerts-table th { text-align: left; background: #f0f2f5; padding: 8px; position: sticky; top: 0; }
-table.alerts-table td { padding: 6px 8px; border-bottom: 1px solid #eee; }
+table.alerts-table td { padding: 6px 8px; border-bottom: 1px solid #eee; vertical-align: top; }
 """
 
 
-def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, level_col: str = "province", n_examples: int = 4):
-    """Ham chinh: lap rap TAT CA cac bieu do/bang o tren thanh MOT trang
-    HTML duy nhat va ghi ra file ``output_path``.
-
-    Cau truc trang: KPI card -> bieu do xu huong CHS -> histogram CHS ->
-    bang canh bao -> mot vai "vi du minh hoa" chi tiet (timeline + heatmap
-    truoc/sau) cho cac canh bao tieu bieu.
-    """
-    figs_html = []
-    first = True
-    for fig in [_fig_chs_trend(res, level_col), _fig_chs_histogram(res)]:
-        # Chi nhung thu vien Plotly.js (include_plotlyjs="inline") vao
-        # bieu do DAU TIEN - cac bieu do sau dung chung thu vien da nhung
-        # do, tranh lap lai hang tram KB JavaScript nhieu lan trong cung
-        # mot trang.
-        figs_html.append(fig.to_html(full_html=False, include_plotlyjs="inline" if first else False))
-        first = False
-
-    example_html = ""
-    if not res.alerts.empty:
-        # Chon cac "vi du minh hoa" de hien thi chi tiet: uu tien MOI
-        # nguyen nhan (top_cause) mot vi du tieu bieu nhat (CHS thap
-        # nhat trong nhom nguyen nhan do), de dashboard the hien DA DANG
-        # cac loai bat thuong chu khong chi toan mot loai; neu chua du
-        # ``n_examples`` vi du theo cach nay, bo sung them cac canh bao
-        # CHS thap nhat con lai cho du so luong.
-        by_cell = res.alerts.sort_values("chs").drop_duplicates(subset=["cell_id"])
-        one_per_cause = by_cell.sort_values("chs").drop_duplicates(subset=["top_cause"])
-        remaining = n_examples - len(one_per_cause)
-        extra = by_cell[~by_cell["cell_id"].isin(one_per_cause["cell_id"])].head(max(remaining, 0))
-        examples = pd.concat([one_per_cause, extra]).sort_values("chs").head(n_examples)
-        for _, row in examples.iterrows():
-            tl = _fig_cell_timeline(res, cfg, row["cell_id"])
-            hm = _fig_fingerprint_heatmap(res, cfg, row["cell_id"], row["date"], row.get("top_cause", "?"))
-            parts = []
-            if tl is not None:
-                parts.append(tl.to_html(full_html=False, include_plotlyjs=False))
-            if hm is not None:
-                parts.append(hm.to_html(full_html=False, include_plotlyjs=False))
-            if parts:
-                example_html += f'<section><h2>Vi du: {row["cell_id"]} ({row.get("top_cause","?")}, CHS={row["chs"]:.1f})</h2>' + "".join(parts) + "</section>"
-
-    # Lap rap khung HTML tong the: header -> cac section theo thu tu -
-    # toan bo noi dung (CSS, bieu do, bang) deu duoc nhung TRUC TIEP vao
-    # file nay, khong tham chieu toi tai nguyen ben ngoai nao.
-    html = f"""<!doctype html>
+def page_html(title: str, subtitle: str, sections: str) -> str:
+    return f"""<!doctype html>
 <html lang="vi">
 <head>
 <meta charset="utf-8" />
-<title>Coverage Intelligence Platform - Dashboard</title>
+<title>{title}</title>
 <style>{_PAGE_CSS}</style>
 </head>
 <body>
 <header>
-  <h1>Coverage Intelligence Platform</h1>
-  <p>CF-SCD - Coverage Fingerprint / Spatial Change Detection - du lieu mo phong (demo)</p>
+  <h1>{title}</h1>
+  <p>{subtitle}</p>
 </header>
 <main>
-  <section><h2>Tong quan mang</h2>{_kpi_cards_html(res)}</section>
-  <section><h2>Xu huong Coverage Health Score</h2>{figs_html[0]}</section>
-  <section><h2>Phan bo CHS toan mang</h2>{figs_html[1]}</section>
-  <section><h2>Danh sach canh bao (uu tien theo CHS thap nhat)</h2>{_alerts_table_html(res)}</section>
-  {example_html}
+{sections}
 </main>
 </body>
 </html>"""
 
+
+class _FigWriter:
+    """Nhung plotly.js MOT lan (file chay offline), cac bieu do sau dung chung."""
+
+    def __init__(self):
+        self.first = True
+
+    def __call__(self, fig) -> str:
+        if fig is None:
+            return ""
+        html = fig.to_html(full_html=False, include_plotlyjs="inline" if self.first else False)
+        self.first = False
+        return html
+
+
+def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, level_col: str = "province",
+                    n_examples: int = 4, subtitle: str = "CF-SCD – Coverage Fingerprint / Spatial Change Detection",
+                    extra_sections_html: str = "", note_html: str = ""):
+    """Dashboard ket qua pipeline (Buoc 1-6): tong quan, xu huong va phan bo
+    CHS, canh bao theo ngay/nguyen nhan, bo phat hien da bo phieu, bang canh
+    bao co vi tri cum suy giam, cell can uu tien xu ly, va vi du chi tiet
+    (timeline + heatmap truoc/sau co khoanh vung cum suy giam)."""
+    import dataclasses
+
+    # Giai doan khoi dong: min_baseline_days ngay dau cua ky du lieu, cell cu
+    # chua co baseline rieng nen chi so voi nhom peer va CHS chua co thanh
+    # phan on dinh -> to mo tren bieu do va khong dua vao bang uu tien.
+    # Cell moi xuat hien sau ngay dau (vd tram moi - overshoot) van giu.
+    dates = res.fingerprints.scalar.index.get_level_values("date")
+    d0 = dates.min()
+    warm_end = d0 + pd.Timedelta(days=cfg.min_baseline_days)
+    full = res
+    n_warm = 0
+    if not res.alerts.empty:
+        first_seen = res.fingerprints.scalar.reset_index().groupby("cell_id")["date"].min()
+        a = res.alerts
+        warm = (pd.to_datetime(a["date"]) < warm_end) & (a["cell_id"].map(first_seen) <= d0)
+        # so voi nhom peer la co che du kien de bat overshoot (tram moi) -> giu lai
+        warm &= a.get("top_cause", pd.Series("", index=a.index)) != "OVERSHOOT"
+        n_warm = int(warm.sum())
+        res = dataclasses.replace(res, alerts=a[~warm.to_numpy()])
+
+    def _shade(fig):
+        if fig is not None:
+            fig.add_vrect(x0=d0 - pd.Timedelta(hours=12), x1=warm_end - pd.Timedelta(hours=12), fillcolor="#9e9e9e",
+                          opacity=0.15, line_width=0, annotation_text="Khởi động baseline", annotation_position="top left")
+        return fig
+
+    fw = _FigWriter()
+    trend = fw(_shade(_fig_chs_trend(full, level_col)))
+    hist = fw(_fig_chs_histogram(full))
+    by_cause = fw(_shade(_fig_alerts_by_cause(full)))
+    votes = fw(_fig_detector_votes(res))
+    warm_note = ""
+    if n_warm:
+        warm_note = (f'<p class="note">Vùng xám: <b>{cfg.min_baseline_days} ngày khởi động</b> ({d0.date()} – '
+                     f'{(warm_end - pd.Timedelta(days=1)).date()}) – cell chưa có baseline lịch sử riêng nên chỉ so với nhóm '
+                     f"cell cùng băng và CHS chưa có thành phần ổn định. {n_warm} cảnh báo trong giai đoạn này (trừ Overshoot – "
+                     "loại được thiết kế để phát hiện bằng so sánh nhóm) được hiển thị trên biểu đồ nhưng <b>không</b> đưa vào bảng ưu tiên, danh sách cảnh báo và thống kê bộ phát hiện. "
+                     "Triển khai thực tế nên nạp sẵn ≥ 14 ngày lịch sử trước kỳ theo dõi.</p>")
+
+    example_html = ""
+    if not res.alerts.empty:
+        by_cell = res.alerts.sort_values("chs").drop_duplicates(subset=["cell_id"])
+        one_per_cause = by_cell.sort_values("chs").drop_duplicates(subset=["top_cause"])
+        remaining = n_examples - len(one_per_cause)
+        extra = by_cell[~by_cell["cell_id"].isin(one_per_cause["cell_id"])].head(max(remaining, 0))
+        examples = pd.concat([one_per_cause, extra]).sort_values("chs").head(max(n_examples, len(one_per_cause)))
+        for _, row in examples.iterrows():
+            tl = _fig_cell_timeline(res, cfg, row["cell_id"])
+            hm = _fig_fingerprint_heatmap(res, cfg, row["cell_id"], row["date"], _cause_label(row.get("top_cause", "?")))
+            if hm is not None:
+                shape = _cluster_shape(row, cfg, "x2", "y2")
+                if shape is not None:
+                    hm.add_shape(**shape)
+            loc = _fmt_location(row)
+            info = (f'<p style="font-size:13px">Bộ phát hiện: <b>{_votes_txt(row)}</b>'
+                    + (f' · Cụm suy giảm: <b>{loc}</b> (khung đen trên heatmap)' if loc else "")
+                    + f' · Khuyến nghị: {CAUSE_ACTIONS.get(row.get("top_cause"), "")}</p>')
+            parts = [fw(tl), fw(hm)]
+            example_html += (f'<section><h2>Ví dụ: {row["cell_id"]} – {_cause_label(row.get("top_cause", "?"))}, '
+                             f'CHS {row["chs"]:.1f} ({pd.Timestamp(row["date"]).date()})</h2>{info}' + "".join(parts) + "</section>")
+
+    peer_note = ""
+    if not res.alerts.empty and "baseline_source" in res.alerts:
+        n_peer = int((res.alerts["baseline_source"] == "peer").sum())
+        if n_peer:
+            peer_note = (f'<p class="note">* {n_peer}/{len(res.alerts)} cảnh báo được so với <b>nhóm peer</b> (cell cùng băng) '
+                         "vì cell chưa đủ lịch sử riêng (thường là trạm mới) – đây là cách phát hiện overshoot ở trạm mới.</p>")
+    sections = f"""
+  <section><h2>Tổng quan mạng</h2>{note_html}{_kpi_cards_html(res)}</section>
+  <section><h2>Xu hướng Coverage Health Score</h2>{warm_note}{trend}</section>
+  <section><h2>Phân bố CHS toàn mạng</h2>{hist}</section>
+  <section><h2>Cảnh báo theo ngày và nguyên nhân</h2>{by_cause}{votes}</section>
+  <section><h2>Cell cần ưu tiên xử lý</h2>{peer_note}{_priority_cells_html(res)}</section>
+  <section><h2>Danh sách cảnh báo (ưu tiên CHS thấp nhất)</h2><div class="scroll">{_alerts_table_html(res)}</div></section>
+  {extra_sections_html}
+  {example_html}"""
     with open(output_path, "w", encoding="utf-8") as f:
-        f.write(html)
+        f.write(page_html("Coverage Intelligence Platform", subtitle, sections))
     return output_path
