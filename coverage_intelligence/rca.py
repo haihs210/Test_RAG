@@ -183,28 +183,41 @@ def _score_patterns(
     # LAI DUOC CAI THIEN (vi bup song chinh cua anten da xoay sang huong
     # khac). Day la ly do frac_improved (ty le sector duoc cai thien) la
     # yeu to co trong so lon nhat (0.4) trong cong thuc nay. ---
-    scores["AZIMUTH_DRIFT"] = float(
-        np.clip(
-            0.4 * min(frac_improved / 0.2, 1.2)
-            + 0.3 * min(abs(peak_shift_deg) / 45.0, 1.2)
-            + 0.2 * min(max(dir_imbalance_delta, 0) / 10.0, 1.2)
-            + 0.1 * min(shape_changed / 0.4, 1.2),
-            0,
-            1,
-        )
+    # Lech azimuth = tin hieu PHAN BO LAI: co huong tot len THI PHAI co huong
+    # xau di (``redistribution``), va ban kinh gan nhu giu nguyen. Ban kinh
+    # gian manh la dau hieu cua Overshoot chu khong phai lech huong, nen
+    # diem Azimuth bi giam theo muc gian ban kinh.
+    growth = max(radius_change_signed, 0.0)  # chi tinh phan BAN KINH MO RONG (duong)
+    redistribution = min(frac_improved, frac_degraded)
+    radius_penalty = 1.0 - 0.6 * min(growth / (2 * radius_change_ref), 1.0)
+    scores["AZIMUTH_DRIFT"] = radius_penalty * (
+        0.3 * min(frac_improved / 0.2, 1.2)
+        + 0.2 * min(redistribution / 0.1, 1.2)
+        + 0.25 * min(abs(peak_shift_deg) / 45.0, 1.2)
+        + 0.15 * min(max(dir_imbalance_delta, 0) / 10.0, 1.2)
+        + 0.1 * min(shape_changed / 0.4, 1.2)
     )
 
-    # --- OVERSHOOT (vung phu vuot thiet ke): doi nguoc voi Tilt/Power
-    # drift - ban kinh hieu dung MO RONG vuot nguong so voi baseline (rieng
-    # cua cell hoac cua nhom peer). Neu baseline dang dung la cua NHOM PEER
-    # (tuc day co the la mot tram MOI, chua co lich su rieng - dung dung
-    # kich ban Overshoot ma thuat toan nham toi), cong them diem thuong
-    # (peer_bonus) vi do chinh la tinh huong dien hinh nhat cua nguyen
-    # nhan nay. ---
-    growth = max(radius_change_signed, 0.0)  # chi tinh phan BAN KINH MO RONG (duong)
+    # --- OVERSHOOT (vung phu vuot thiet ke): ban kinh hieu dung MO RONG so
+    # voi baseline (rieng hoac nhom peer) VA RSRP tot len RONG KHAP (it huong
+    # xau di). Baseline nhom peer (tram moi, chua co lich su rieng) duoc cong
+    # them diem thuong (peer_bonus) - tinh huong dien hinh cua nguyen nhan nay. ---
     peer_bonus = 0.15 if baseline_source == "peer" else 0.0
-    scores["OVERSHOOT"] = float(np.clip(0.75 * min(growth / radius_change_ref, 1.5) + peer_bonus, 0, 1))
+    rsrp_gain = max(-(row.get("rsrp_drop_db", 0.0) or 0.0), 0.0)
+    broad_gain = frac_improved * (1.0 - min(frac_degraded / 0.3, 1.0))
+    scores["OVERSHOOT"] = (
+        0.6 * min(growth / radius_change_ref, 1.5)
+        + 0.2 * min(broad_gain / 0.3, 1.2)
+        + 0.1 * min(rsrp_gain / 3.0, 1.2)
+        + peer_bonus
+    )
 
+    # Diem tho (chua chan tran) dung de XEP HANG - tranh hoa khi nhieu
+    # nguyen nhan cung cham tran 1,0 (truoc day nguyen nhan dung truoc trong
+    # danh sach luon thang khi hoa). Diem hien thi van chan trong [0, 1].
+    raw = {k: float(v) for k, v in scores.items()}
+    scores = {k: float(np.clip(v, 0, 1)) for k, v in raw.items()}
+    scores["_raw"] = raw
     return scores
 
 
@@ -304,6 +317,7 @@ def diagnose_alerts(
             frac_improved,
             baseline_source,
         )
+        raw = scores.pop("_raw")
 
         # --- Doi chieu Alarm: tim cac Alarm cua CHINH cell nay, co thoi
         # gian hoat dong (raised_at..cleared_at) GIAO VOI khoang +/-2 ngay
@@ -320,6 +334,7 @@ def diagnose_alerts(
             if boost:
                 cause, amount = boost
                 scores[cause] = float(np.clip(scores.get(cause, 0.0) + amount, 0, 1))
+                raw[cause] = raw.get(cause, 0.0) + amount
                 matched_alarms.append(arow["alarm_type"])
 
         # --- Tuong quan voi cell lan can: neu ty le cell lan can CUNG bat
@@ -339,12 +354,13 @@ def diagnose_alerts(
         spatial_scope = "wide-area" if neighbor_ratio >= cfg.neighbor_corr_threshold else "localized"
         if spatial_scope == "wide-area":
             scores = {k: v * 0.7 for k, v in scores.items()}  # de-prioritize per-cell causes
+            raw = {k: v * 0.7 for k, v in raw.items()}
 
         # Xep hang cac nguyen nhan theo diem giam dan, lay 2 nguyen nhan
         # co diem cao nhat (hang dau va hang nhi) de dua vao ket qua -
         # cung cap ca phuong an du phong neu nguyen nhan hang dau sau nay
         # bi ky su xac minh la sai.
-        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        ranked = sorted(scores.items(), key=lambda kv: (kv[1], raw.get(kv[0], 0.0)), reverse=True)
         top_cause, top_conf = ranked[0]
         second_cause, second_conf = ranked[1] if len(ranked) > 1 else (None, 0.0)
 
