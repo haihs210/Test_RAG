@@ -31,6 +31,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from coverage_intelligence.config import real_data_config  # noqa: E402
+from coverage_intelligence.detection import _clusters, _detrend_by_ring  # noqa: E402
 from coverage_intelligence.features import compute_fingerprints  # noqa: E402
 from coverage_intelligence.loader_cell_config import attach_geometry, load_cell_config_xlsx  # noqa: E402
 from coverage_intelligence.mentor_log import HotspotRules, limit_hotspots, load_measurements  # noqa: E402
@@ -55,6 +56,38 @@ def _ssi(a_mean, a_dens, b_mean):
     den = np.sqrt((w * da**2).sum(1) * (w * db**2).sum(1))
     with np.errstate(invalid="ignore", divide="ignore"):
         return pd.Series(np.where(den > 1e-9, (w * da * db).sum(1) / den, np.nan), index=a_mean.index)
+
+
+def _ssi_detrended(a_mean, a_dens, b_mean, n_dirs):
+    am, bm = a_mean.to_numpy(float), b_mean.reindex(a_mean.index).to_numpy(float)
+    w = np.nan_to_num(a_dens.to_numpy(float))
+    valid = ~np.isnan(am) & ~np.isnan(bm)
+    w = np.where(valid, w, 0.0)
+    ws = w.sum(axis=1, keepdims=True)
+    w = w / np.where(ws == 0, 1, ws)
+    am = _detrend_by_ring(np.nan_to_num(am), w, n_dirs)
+    bm = _detrend_by_ring(np.nan_to_num(bm), w, n_dirs)
+    den = np.sqrt((w * am**2).sum(1) * (w * bm**2).sum(1))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return pd.Series(np.where(den > 1e-9, (w * am * bm).sum(1) / den, np.nan), index=a_mean.index)
+
+
+def _local_cluster_stat(a_mean, a_calls, b_mean, b_calls, n_dirs, sigma_db=9.0, z_thr=2.0, min_calls=5):
+    """Cum o suy giam manh nhat (tong z am nhat) - z dung sai so chuan tu
+    do lech RSRP giua cac cuoc goi trong o (~9 dB tren log 1 gio)."""
+    am, bm = a_mean.to_numpy(float), b_mean.reindex(a_mean.index).to_numpy(float)
+    ca, cb = a_calls.to_numpy(float), b_calls.reindex(a_calls.index).to_numpy(float)
+    ok = (ca >= min_calls) & (cb >= min_calls) & ~np.isnan(am) & ~np.isnan(bm)
+    with np.errstate(all="ignore"):
+        z = np.where(ok, (bm - am) / (sigma_db * np.sqrt(1 / np.maximum(ca, 1) + 1 / np.maximum(cb, 1))), np.nan)
+    n_rings = am.shape[1] // n_dirs
+    out = np.zeros(len(am))
+    for i in range(len(am)):
+        zz = z[i, : n_rings * n_dirs].reshape(n_rings, n_dirs)
+        m = np.nan_to_num(zz, nan=0.0) <= -z_thr
+        if m.any():
+            out[i] = min(float(np.sum([zz[r, d] for r, d in c])) for c in _clusters(m))
+    return pd.Series(out, index=a_mean.index)
 
 
 def _min_bin_drop(a_mean, a_calls, b_mean, b_calls, min_calls=5):
@@ -103,7 +136,10 @@ def evaluate(ue: pd.DataFrame, steps, widths=(20.0, 40.0), drop_db=8.0, min_cell
 
         ssi_null = _ssi(a_mean, a_dens, b_mean)
         bin_null = _min_bin_drop(a_mean, a_calls, b_mean, b_calls)
+        ssid_null = _ssi_detrended(a_mean, a_dens, b_mean, n_dirs)
+        loc_null = _local_cluster_stat(a_mean, a_calls, b_mean, b_calls, n_dirs)
         t_ssi, t_bin = np.nanpercentile(ssi_null, 5), np.nanpercentile(bin_null, 5)
+        t_ssid, t_loc = np.nanpercentile(ssid_null, 5), np.nanpercentile(loc_null, 5)
         row = {
             "huong_do": step, "so_sector": n_dirs, "so_cell": len(idx),
             "fill_rate": float(np.nanmedian(fill)),
@@ -125,6 +161,10 @@ def evaluate(ue: pd.DataFrame, steps, widths=(20.0, 40.0), drop_db=8.0, min_cell
             row[f"det_ssi_{int(W)}"] = float((ssi_inj < t_ssi).mean())
             row[f"det_bin_{int(W)}"] = float((bin_inj < t_bin).mean())
             row[f"ssi_drop_median_{int(W)}"] = float(np.nanmedian(ssi_null - ssi_inj))
+            row[f"det_ssid_{int(W)}"] = float((_ssi_detrended(a_mean, a_dens, i_mean, n_dirs) < t_ssid).mean())
+            # cum cuc bo: thong ke <= nguong (am hon) va < 0 (co it nhat mot cum)
+            loc_inj = _local_cluster_stat(a_mean, a_calls, i_mean, i_calls, n_dirs)
+            row[f"det_local_{int(W)}"] = float(((loc_inj <= min(t_loc, -1e-9))).mean())
         rows.append(row)
     return pd.DataFrame(rows)
 

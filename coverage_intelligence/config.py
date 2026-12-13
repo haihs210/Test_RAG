@@ -144,6 +144,37 @@ class CFSCDConfig:
     # gia, vi chi mot phuong phap bao dong rieng le co the la nhieu/sai.
     ensemble_votes_required: int = 2  # out of {rule, ssi, time-series}
 
+    # ===== Nhom C - cai tien phat hien (mac dinh = hanh vi cu) =====
+    # C1a: "raw" = SSI tren ma tran Ring x Direction tho (cu); "detrended" =
+    # tru muc trung binh cua TUNG ring (co trong so density baseline) o ca
+    # hien tai va baseline truoc khi tinh tuong quan, de xu huong suy hao
+    # theo khoang cach khong lan at hinh dang theo huong.
+    ssi_mode: str = "raw"
+    # Nguong canh bao rieng cho SSI bo xu huong (phan phoi khac SSI tho).
+    # Hieu chuan tren mo phong (80 cell x 35 ngay, 2 seed): SSI bo xu huong cua
+    # cell binh thuong co p0,1% = 0,967 -> nguong 0,965. Can hieu chuan lai
+    # tren du lieu that nhieu ngay.
+    ssi_detrended_alert_threshold: float = 0.965
+    # C1b: phat hien CUM o suy giam cuc bo (z-score tung o so voi baseline
+    # median/MAD theo ngay, gom o lien ke tren luoi ring x huong vong tron).
+    local_change: bool = False
+    local_z_threshold: float = 3.0       # o "suy giam" khi z <= -nguong
+    local_min_cluster_bins: int = 2      # so o toi thieu cua mot cum
+    local_min_drop_db: float = 4.0       # muc giam trung binh toi thieu cua cum
+    local_min_count: int = 5             # o can >= so mau nay (hien tai va baseline)
+    local_mad_floor_db: float = 1.5      # san MAD (dB) tranh z qua lon khi baseline qua phang
+    # C2: phieu "hinh dang" = ssi_flag HOAC local_flag (khi local_change bat).
+    # Outage di thang (khong qua bo phieu) khi so mau sut >= nguong nay
+    # (None = tat).
+    outage_bypass_sample_drop: Optional[float] = None
+    # C2: "shape" = SSI va cum cuc bo gop thanh MOT phieu (bo phieu 2/3 tren
+    # rule, shape, time-series); "separate" = hai phieu rieng (bo phieu
+    # ``ensemble_votes_required`` tren 4 phuong phap) - cho phep canh bao
+    # bien dong chi thay doi HINH DANG (vi du lech azimuth: RSRP trung binh
+    # khong doi nen rule va time-series khong bat) khi CA HAI bo phat hien
+    # hinh dang cung dong y.
+    shape_votes: str = "shape"
+
     # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
     # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh
     # ty le tuong quan bat thuong (dung de phan biet su co cuc bo voi su
@@ -215,6 +246,7 @@ def real_data_config(
       khoi Grid Feature, luu dang thua.
     * Direction: ``360 / direction_step_deg`` sector.
     * B1: trong so ``weight_s`` (tran p99), do tin cay theo ``call_index``.
+    * C: SSI bo xu huong, cum suy giam cuc bo, bo phieu 2 tren 4 (V5).
     """
     n_dirs = int(round(360.0 / direction_step_deg))
     if abs(n_dirs * direction_step_deg - 360.0) > 1e-6:
@@ -228,6 +260,14 @@ def real_data_config(
         grid_sparse=True,
         weight_col="weight_s",
         calls_col="call_index",
+        # Nhom C (phuong an V5): SSI bo xu huong + cum suy giam cuc bo, bo
+        # phieu 2 tren 4. Tren mo phong: lech azimuth 32,5% -> 46,4% ngay
+        # su co, che chan 71% -> 87%, bao dong gia ~0,1%. Tren log that
+        # (cay suy giam -8 dB): cum cuc bo phat hien 22-47% so voi 5-10%
+        # cua SSI. Nguong can hieu chuan lai tren log nhieu ngay.
+        ssi_mode="detrended",
+        local_change=True,
+        shape_votes="separate",
     )
     params.update(overrides)
     return CFSCDConfig(**params)

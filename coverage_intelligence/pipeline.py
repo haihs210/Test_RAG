@@ -25,7 +25,14 @@ import pandas as pd
 
 from .baseline import compute_baseline, find_outlier_dates, peer_group_baseline
 from .config import CFSCDConfig
-from .detection import compute_ssi, ensemble_vote, merge_baselines, rule_based_flags, time_series_flags
+from .detection import (
+    compute_ssi,
+    ensemble_vote,
+    local_change_flags,
+    merge_baselines,
+    rule_based_flags,
+    time_series_flags,
+)
 from .features import FingerprintTable, compute_fingerprints
 from .health_score import aggregate_health_score, compute_health_score
 from .rca import build_neighbor_index, diagnose_alerts
@@ -124,7 +131,8 @@ class CoverageIntelligencePipeline:
         rule_df = rule_based_flags(scalar, eff_scalar, cfg)
         ssi_df = compute_ssi(ring_direction, eff_rd, cfg)
         ts_df = time_series_flags(scalar, eff_scalar, cfg)
-        detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg)
+        local_df = local_change_flags(ring_direction, eff_rd, cfg) if cfg.local_change else None
+        detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df)
         # Ghi lai baseline dang dung la "own" hay "peer" cho tung dong - rca.py
         # dung thong tin nay de cham diem Overshoot (uu tien khi dang dung
         # baseline peer, dac trung cho tram moi chua co lich su rieng).

@@ -122,7 +122,18 @@ pipeline.
 4. `detection.py` runs three independent detectors (rule-based, Spatial
    Similarity Index on the `ring_direction` map, EWMA+CUSUM+trend-residual
    time series) and combines them via `ensemble_vote` - an alert requires
-   `cfg.ensemble_votes_required` (default 2/3) methods to agree.
+   `cfg.ensemble_votes_required` (default 2/3) methods to agree. Opt-in
+   group C options (off by default, on in `real_data_config`):
+   `ssi_mode="detrended"` (per-ring mean removed before the SSI
+   correlation; own threshold `ssi_detrended_alert_threshold`),
+   `local_change` (`local_change_flags`: per-bin z vs baseline median/MAD,
+   connected clusters on the ring x circular-direction grid, reports where
+   the drop is), `shape_votes="separate"` (SSI and local cluster vote
+   separately, 2 of 4 - lets shape-only changes such as azimuth drift
+   alert) and `outage_bypass_sample_drop`. `scripts/eval_detection_variants.py`
+   compares variants on synthetic data; detrending alone hurts
+   TILT_POWER_DRIFT (radial change), so don't enable it without
+   `local_change`.
 5. `rca.py` scores each alert against a small hand-written pattern table
    (`_score_patterns`) using the *sign* of `radius_change_signed` (shrink =
    tilt/power drift, growth = overshoot) and direction-bin
