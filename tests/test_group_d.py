@@ -172,3 +172,16 @@ def test_kpi_and_radio_partials_finalize():
     assert sc["serving_calls"] == 3 and sc["drop_count"] == 1
     assert np.isnan(sc["drop_per_100_calls"])  # < 30 cuoc goi
     assert sc["radio_sample_count"] == 4 and sc["radio_rsrp_mean"] == pytest.approx(-100.0)
+
+
+def test_alert_episodes_groups_consecutive_days():
+    import pandas as pd
+    from coverage_intelligence.dashboard import alert_episodes
+    a = pd.DataFrame({
+        "cell_id": ["A", "A", "A", "A", "B", "A"],
+        "date": pd.to_datetime(["2026-01-01", "2026-01-02", "2026-01-04", "2026-01-20", "2026-01-02", "2026-01-21"]),
+    })
+    ep = alert_episodes(a)
+    assert ep.nunique() == 3
+    assert ep.iloc[0] == ep.iloc[1] == ep.iloc[2]
+    assert ep.iloc[3] == ep.iloc[5] != ep.iloc[0]

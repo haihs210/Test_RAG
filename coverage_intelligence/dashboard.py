@@ -29,6 +29,27 @@ CLASS_COLORS = {
 }
 
 
+EPISODE_GAP_DAYS = 3
+
+
+def alert_episodes(alerts: pd.DataFrame, gap_days: int = EPISODE_GAP_DAYS) -> pd.Series:
+    """Gan ma dot su co cho moi canh bao (cell-ngay). Cac ngay canh bao cua
+    cung cell cach nhau <= ``gap_days`` ngay thuoc cung mot dot (vd nghi 1-2
+    ngay do khong du xac nhan van la mot dot). Tra ve Series cung index voi
+    ``alerts``, gia tri "cell_id#k"."""
+    if alerts.empty:
+        return pd.Series(dtype=object)
+    d = pd.to_datetime(alerts["date"])
+    order = np.lexsort((d.to_numpy(), alerts["cell_id"].to_numpy()))
+    a = pd.DataFrame({"cell": alerts["cell_id"].to_numpy()[order], "d": d.to_numpy()[order]})
+    new = (a["cell"] != a["cell"].shift()) | ((a["d"] - a["d"].shift()).dt.days > gap_days)
+    k = new.astype(int).groupby(a["cell"]).cumsum()
+    ep = (a["cell"].astype(str) + "#" + k.astype(str)).to_numpy()
+    out = np.empty(len(alerts), dtype=object)
+    out[order] = ep
+    return pd.Series(out, index=alerts.index)
+
+
 def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
     """Sinh HTML cho hang the chi so (KPI card) o dau dashboard: CHS toan
     mang, so luong cell, so canh bao dang hoat dong, va so cell o tung
@@ -52,9 +73,13 @@ def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
         wq = latest["sample_count"]
         cards += [("Chất lượng hiện tại", f"{(latest['chs_quality'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f"),
                   ("Ổn định / biến động", f"{(latest['chs_change'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f")]
+    n_alert_cells = 0 if res.alerts.empty else res.alerts["cell_id"].nunique()
+    n_episodes = 0 if res.alerts.empty else alert_episodes(res.alerts).nunique()
     cards += [
         ("Số cell", f"{n_cells}", "#37474f"),
-        ("Cảnh báo (sau khởi động)", f"{n_alerts}", "#37474f"),
+        ("Cell có cảnh báo", f"{n_alert_cells}", "#37474f"),
+        ("Đợt sự cố", f"{n_episodes}", "#37474f"),
+        ("Cell-ngày cảnh báo", f"{n_alerts}", "#78909c"),
     ]
     for cls in ["Excellent", "Good", "Warning", "Critical"]:
         cards.append((cls, str(int(counts.get(cls, 0))), CLASS_COLORS[cls]))
@@ -64,7 +89,14 @@ def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
         f'<div class="kpi-label">{label}</div></div>'
         for label, value, color in cards
     )
-    return f'<div class="kpi-row">{cells_html}</div>'
+    note = ""
+    if n_alerts:
+        n_days = res.fingerprints.scalar.index.get_level_values("date").nunique()
+        note = (f'<p class="note">Một <b>cell-ngày cảnh báo</b> = một cell bị cảnh báo trong một ngày: cell bị sự cố '
+                f"kéo dài 30 ngày được đếm 30 lần. <b>Đợt sự cố</b> gộp các ngày cảnh báo liên tiếp của cùng cell "
+                f"(nghỉ ≤ {EPISODE_GAP_DAYS} ngày vẫn tính là một đợt). Kỳ dữ liệu: {n_cells} cell × {n_days} ngày; "
+                "không tính các ngày khởi động baseline.</p>")
+    return f'<div class="kpi-row">{cells_html}</div>{note}'
 
 
 def _fig_chs_trend(res: PipelineResult, level_col: str) -> go.Figure:
@@ -300,15 +332,17 @@ def _alerts_table_html(res: PipelineResult, top_n: int = 40) -> str:
     return _table_html(view)
 
 
-def _priority_cells_html(res: PipelineResult, top_n: int = 20) -> str:
+def _priority_cells_html(res: PipelineResult, top_n: int = 50) -> str:
     """Cell can uu tien xu ly: gop canh bao theo cell."""
     if res.alerts.empty:
         return "<p>Không có cảnh báo nào.</p>"
     a = res.alerts.copy()
     a["date"] = pd.to_datetime(a["date"])
+    a["_ep"] = alert_episodes(a)
     g = a.sort_values("date").groupby("cell_id")
     view = pd.DataFrame({
         "Số ngày cảnh báo": g.size(),
+        "Số đợt": g["_ep"].nunique(),
         "CHS thấp nhất": g["chs"].min().round(1),
         "Nguyên nhân chính": g["top_cause"].agg(lambda s: _cause_label(s.value_counts().idxmax())),
         "Lần đầu": g["date"].min().dt.strftime("%Y-%m-%d"),
@@ -319,11 +353,14 @@ def _priority_cells_html(res: PipelineResult, top_n: int = 20) -> str:
         "So với": g["baseline_source"].agg(lambda s: "Nhóm peer*" if (s == "peer").all() else (
             "Lịch sử cell" if (s == "own").all() else "Cả hai")) if "baseline_source" in a else "",
     })
+    n_all = len(view)
     view = view.sort_values(["CHS thấp nhất", "Số ngày cảnh báo"], ascending=[True, False]).head(top_n)
     view = view.reset_index().rename(columns={"cell_id": "Cell"})
     view["_color"] = view["CHS thấp nhất"].map(
         lambda v: CLASS_COLORS["Critical"] if v < 50 else CLASS_COLORS["Warning"] if v < 70 else CLASS_COLORS["Good"])
-    return _table_html(view)
+    head = (f'<p class="note">Hiển thị {len(view)}/{n_all} cell có cảnh báo, xếp theo CHS thấp nhất.</p>'
+            if n_all > len(view) else "")
+    return head + _table_html(view)
 
 
 def _chronic_cells_html(res: PipelineResult, cfg: CFSCDConfig, days: int = 7, threshold: float = 50.0,
@@ -371,25 +408,43 @@ def _fig_alerts_by_cause(res: PipelineResult) -> Optional[go.Figure]:
     for c in t.columns:
         fig.add_trace(go.Bar(x=t.index, y=t[c], name=_cause_label(c), marker_color=CAUSE_COLORS.get(c)))
     fig.update_layout(barmode="stack", template="plotly_white", height=360,
-                      title="Số cảnh báo theo ngày và nguyên nhân chẩn đoán",
-                      xaxis_title="Ngày", yaxis_title="Số cảnh báo", legend_title="Nguyên nhân")
+                      title="Số cell có cảnh báo mỗi ngày, theo nguyên nhân chẩn đoán",
+                      xaxis_title="Ngày", yaxis_title="Số cell", legend_title="Nguyên nhân")
     return fig
 
 
 def _fig_detector_votes(res: PipelineResult) -> Optional[go.Figure]:
+    """Bo phat hien da bo phieu, tinh THEO DOT SU CO: mot bo duoc tinh cho
+    dot neu bo phieu o it nhat mot ngay cua dot. Tinh theo cell-ngay se bi
+    phong dai boi cac su co keo dai (moi ngay dem mot lan)."""
     if res.alerts.empty:
         return None
-    a = res.alerts
-    labels, vals = [], []
+    a = res.alerts.copy()
+    a["_ep"] = alert_episodes(a)
+    n_ep = a["_ep"].nunique()
+    labels, vals, cd = [], [], []
     for col, lab in [("rule_flag", "Quy tắc (RSRP/bán kính/số mẫu)"), ("ssi_flag", "SSI (hình dạng)"),
                      ("local_flag", "Cụm suy giảm cục bộ"), ("ts_flag", "Chuỗi thời gian (EWMA/CUSUM/STL)")]:
         if col in a:
+            f = a[col].fillna(False).astype(bool)
             labels.append(lab)
-            vals.append(int(a[col].fillna(False).astype(bool).sum()))
+            vals.append(int(a.loc[f, "_ep"].nunique()))
+            cd.append(int(f.sum()))
+    if "drift_alert" in a and a["drift_alert"].fillna(False).astype(bool).any():
+        f = a["drift_alert"].fillna(False).astype(bool)
+        labels.append("Kênh so 4 tuần trước (nhóm E)")
+        vals.append(int(a.loc[f, "_ep"].nunique()))
+        cd.append(int(f.sum()))
     fig = go.Figure(go.Bar(x=vals, y=labels, orientation="h", marker_color="#546e7a",
-                           text=[f"{v} ({v / len(a):.0%})" for v in vals], textposition="auto"))
-    fig.update_layout(template="plotly_white", height=300, title="Bộ phát hiện đã bỏ phiếu trong các cảnh báo",
-                      xaxis_title="Số cảnh báo", margin=dict(l=260))
+                           text=[f"{v} đợt ({v / n_ep:.0%})" for v in vals], textposition="auto",
+                           customdata=cd,
+                           hovertemplate="%{y}: %{x} đợt; %{customdata} cell-ngày<extra></extra>"))
+    fig.update_layout(template="plotly_white", height=320,
+                      title=f"Bộ phát hiện đã tham gia, tính theo đợt sự cố (tổng {n_ep} đợt)",
+                      xaxis_title="Số đợt sự cố", margin=dict(l=260))
+    fig.add_annotation(text="Mỗi cảnh báo cần ≥ 2 bộ đồng ý nên tổng các thanh vượt 100%.",
+                       xref="paper", yref="paper", x=0, y=-0.32, showarrow=False, font=dict(size=11, color="#616161"),
+                       xanchor="left")
     return fig
 
 
@@ -537,11 +592,13 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
     if not res.alerts.empty and "baseline_source" in res.alerts:
         n_peer = int((res.alerts["baseline_source"] == "peer").sum())
         if n_peer:
-            peer_note = (f'<p class="note">* {n_peer}/{len(res.alerts)} cảnh báo được so với <b>nhóm peer</b> (cell cùng băng) '
+            peer_note = (f'<p class="note">* {n_peer}/{len(res.alerts)} cell-ngày cảnh báo được so với <b>nhóm peer</b> (cell cùng băng) '
                          "vì cell chưa đủ lịch sử riêng (thường là trạm mới) – đây là cách phát hiện overshoot ở trạm mới.</p>")
         if "drift_alert" in res.alerts and res.alerts["drift_alert"].fillna(False).astype(bool).any():
-            n_dr = int(res.alerts["drift_alert"].fillna(False).astype(bool).sum())
-            peer_note += (f'<p class="note">{n_dr} cảnh báo được phát hiện khi <b>so với vân tay của chính cell 4 tuần '
+            fdr = res.alerts["drift_alert"].fillna(False).astype(bool)
+            n_dr = int(fdr.sum())
+            n_dr_ep = int(alert_episodes(res.alerts)[fdr].nunique())
+            peer_note += (f'<p class="note">{n_dr} cell-ngày cảnh báo ({n_dr_ep} đợt) được phát hiện khi <b>so với vân tay của chính cell 4 tuần '
                           "trước</b>: thay đổi diễn ra từ từ, hoặc sự cố đã kéo dài hơn 2 tuần nên baseline 14 ngày đã "
                           "\"quen\" với trạng thái mới.</p>")
     sections = f"""
