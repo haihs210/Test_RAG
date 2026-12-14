@@ -288,7 +288,10 @@ def _alerts_table_html(res: PipelineResult, top_n: int = 40) -> str:
         "Tin cậy": a["top_confidence"].round(2) if "top_confidence" in a else "",
         "Nguyên nhân 2": a["second_cause"].map(_cause_label) if "second_cause" in a else "",
         "Phạm vi": a["spatial_scope"].map({"localized": "Riêng cell", "wide-area": "Diện rộng"}) if "spatial_scope" in a else "",
-        "So với": a["baseline_source"].map({"own": "Lịch sử cell", "peer": "Nhóm peer*"}) if "baseline_source" in a else "",
+        "So với": (np.where(a["drift_alert"].fillna(False).astype(bool), "4 tuần trước",
+                            a["baseline_source"].map({"own": "Lịch sử cell", "peer": "Nhóm peer*"}))
+                   if "drift_alert" in a else a["baseline_source"].map({"own": "Lịch sử cell", "peer": "Nhóm peer*"}))
+        if "baseline_source" in a else "",
         "Bộ phát hiện": a.apply(_votes_txt, axis=1),
         "Vị trí suy giảm": a.apply(_fmt_location, axis=1),
         "Khuyến nghị": a["top_cause"].map(CAUSE_ACTIONS) if "top_cause" in a else "",
@@ -311,6 +314,8 @@ def _priority_cells_html(res: PipelineResult, top_n: int = 20) -> str:
         "Lần đầu": g["date"].min().dt.strftime("%Y-%m-%d"),
         "Gần nhất": g["date"].max().dt.strftime("%Y-%m-%d"),
         "Vị trí suy giảm (gần nhất)": g.apply(lambda x: next((t for t in x.iloc[::-1].apply(_fmt_location, axis=1) if t), "")),
+        "So 4 tuần trước": g["drift_alert"].agg(lambda s: "Có" if s.fillna(False).astype(bool).any() else "")
+        if "drift_alert" in a else "",
         "So với": g["baseline_source"].agg(lambda s: "Nhóm peer*" if (s == "peer").all() else (
             "Lịch sử cell" if (s == "own").all() else "Cả hai")) if "baseline_source" in a else "",
     })
@@ -534,6 +539,11 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
         if n_peer:
             peer_note = (f'<p class="note">* {n_peer}/{len(res.alerts)} cảnh báo được so với <b>nhóm peer</b> (cell cùng băng) '
                          "vì cell chưa đủ lịch sử riêng (thường là trạm mới) – đây là cách phát hiện overshoot ở trạm mới.</p>")
+        if "drift_alert" in res.alerts and res.alerts["drift_alert"].fillna(False).astype(bool).any():
+            n_dr = int(res.alerts["drift_alert"].fillna(False).astype(bool).sum())
+            peer_note += (f'<p class="note">{n_dr} cảnh báo được phát hiện khi <b>so với vân tay của chính cell 4 tuần '
+                          "trước</b>: thay đổi diễn ra từ từ, hoặc sự cố đã kéo dài hơn 2 tuần nên baseline 14 ngày đã "
+                          "\"quen\" với trạng thái mới.</p>")
     sections = f"""
   <section><h2>Tổng quan mạng</h2>{note_html}{_kpi_cards_html(res, cfg.chs_quality_mode == "time_share")}</section>
   <section><h2>Xu hướng Coverage Health Score</h2>{warm_note}{trend}</section>

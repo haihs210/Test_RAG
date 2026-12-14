@@ -50,6 +50,8 @@ SCENARIO_TYPES = [
     "AZIMUTH_DRIFT",
     "OVERSHOOT",
     "NEIGHBOR_CHANGE",
+    "AZIMUTH_CREEP",
+    "SHADOW_GROWTH",
     "NONE",
 ]
 
@@ -161,6 +163,7 @@ def pick_scenarios(
     n_per_type: int = 3,
     start_day_range=(18, 24),
     extra_kinds=(),
+    creep_start_day_range=(10, 16),
 ) -> List[ScenarioSpec]:
     """Chon ngau nhien (nhung co chu dich, dam bao DU CA 5 LOAI) mot so
     luong nho cell de "tiem" bat thuong vao, phuc vu minh hoa/kiem thu.
@@ -179,7 +182,8 @@ def pick_scenarios(
         for _ in range(n_per_type):
             if idx >= len(pool):
                 break
-            start_day = int(rng.integers(*start_day_range))
+            start_day = int(rng.integers(*(creep_start_day_range if kind in ("AZIMUTH_CREEP", "SHADOW_GROWTH")
+                                           else start_day_range)))
             params = {}
             if kind == "SHADOWING":
                 # center_bearing: huong trung tam bi che chan (do); extra_loss_db:
@@ -198,6 +202,15 @@ def pick_scenarios(
                 # xac suat take_prob; song cua cell khong doi (tuy chon, opt-in).
                 params = dict(center_bearing=float(rng.uniform(0, 360)), half_width=80.0,
                               min_dist_frac=0.45, take_prob=0.9)
+            elif kind == "AZIMUTH_CREEP":
+                # Anten XOAY DAN (vd. gio, gia do long): moi ngay them
+                # rate_deg_per_day do, toi da max_deg (tuy chon, opt-in).
+                params = dict(rate_deg_per_day=float(rng.choice([-1, 1])) * rng.uniform(1.5, 2.5), max_deg=70.0)
+            elif kind == "SHADOW_GROWTH":
+                # Vat can LON DAN (cong trinh xay dung, cay): suy hao trong dai
+                # huong +/-35 do tang rate_db_per_day moi ngay, toi da max_db.
+                params = dict(center_bearing=float(rng.uniform(0, 360)), half_width=35.0,
+                              rate_db_per_day=float(rng.uniform(0.35, 0.5)), max_db=14.0)
             elif kind == "AZIMUTH_DRIFT":
                 # drift_deg: do lech huong anten thuc te so voi cau hinh,
                 # co the lech sang trai (-1) hoac phai (+1), do lon 25-60 do.
@@ -432,6 +445,17 @@ def generate_ue_reports(
             taken &= rng.random(m.sum()) < p_["take_prob"]
             idx_m = np.flatnonzero(m)
             keep[idx_m[taken]] = False
+        elif spec.kind == "AZIMUTH_CREEP":
+            days_since = (day_of[m] - spec.start_day).astype(float)
+            p_ = spec.params
+            rot = np.sign(p_["rate_deg_per_day"]) * np.minimum(np.abs(p_["rate_deg_per_day"]) * days_since, p_["max_deg"])
+            azimuth[m] = (azimuth[m] + rot) % 360
+        elif spec.kind == "SHADOW_GROWTH":
+            days_since = (day_of[m] - spec.start_day).astype(float)
+            p_ = spec.params
+            delta = np.abs(_wrap_deg(bearing[m] - p_["center_bearing"]))
+            loss = np.where(delta < p_["half_width"], np.minimum(p_["rate_db_per_day"] * days_since, p_["max_db"]), 0.0)
+            extra_shadow_loss[m] += loss
         elif spec.kind == "AZIMUTH_DRIFT":
             # Huong anten THUC TE lech di so voi gia tri cau hinh (trong
             # bang `cells` goc van giu azimuth_deg CU - chi gia tri dung

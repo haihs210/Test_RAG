@@ -220,6 +220,27 @@ distance from real site coords).
   (`run_demo.py --realistic`, `eval_detection_variants.py --extra-kinds
   NEIGHBOR_CHANGE --weekend-effect`); defaults keep the 5 original scenarios.
 
+### Group E: gradual shape change (`drift.py`, opt-in, on in `real_data_config`)
+
+The 14-day rolling baseline absorbs slow shape changes (antenna creeping a
+few degrees a day, growing obstruction), and also absorbs step changes that
+last longer than ~2 weeks, so daily SSI/local clusters stop alerting.
+- E1 `ssi_cusum`: one-sided CUSUM of (cell's normal SSI - SSI) / scale; normal
+  level and scale from that cell's SSI in [t-35, t-7) days (floor 0.005).
+- E2 `lagged_reference`: reference = own baseline at t - `reference_lag_days`
+  (28, a multiple of 7 so the day type matches); SSI and local clusters vs the
+  reference (`ref_ssi`, `ref_local_*`). Invalid before an "intended change".
+- Drift channel: `drift_votes` = E1 + ref SSI + ref cluster; `drift_alert`
+  when >= `drift_votes_required` (2) and the normal vote didn't fire; still
+  goes through persistence. RCA for drift-only alerts runs against the
+  reference baselines; alert location comes from `ref_local_*`;
+  `alert_kind` = "change"/"drift".
+- E3 `local_pool_days` (3): local clusters also on a count-weighted pool of
+  the last n same-day-type days; used when the 1-day map doesn't flag.
+- Synthetic opt-in kinds AZIMUTH_CREEP and SHADOW_GROWTH (start days 10-16;
+  evaluate with `--n-days 56`); `evaluation.RCA_OK` maps them to
+  AZIMUTH_DRIFT / SHADOWING and reports `first_day_*`.
+
 ### Dashboards
 
 `dashboard.build_dashboard` renders a full pipeline run (steps 1-6). The first

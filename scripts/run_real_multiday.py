@@ -166,6 +166,8 @@ def main():
                     help="CSV lich su thay doi cau hinh: cell_id, changed_at, parameter[, old_value, new_value]")
     ap.add_argument("--feedback", nargs="*", default=[], help="File phan hoi da dien tu cac lan chay truoc")
     ap.add_argument("--no-day-type", action="store_true", help="Baseline khong tach ngay thuong/cuoi tuan")
+    ap.add_argument("--no-drift", action="store_true",
+                    help="Tat phat hien thay doi hinh dang tu tu (so voi 4 tuan truoc, CUSUM tren SSI)")
     ap.add_argument("--persistence-days", type=int, default=2,
                     help="Canh bao khi bat thuong >= so ngay lien tiep nay (1 = canh bao ngay)")
     ap.add_argument("--simulate-days-minutes", type=float, default=None, help=argparse.SUPPRESS)
@@ -186,6 +188,7 @@ def main():
         weight_cap_s=args.weight_cap, baseline_window_days=args.baseline_window_days,
         min_baseline_days=args.min_baseline_days, min_calls_for_detection=args.min_calls,
         persistence_days=args.persistence_days,
+        drift_detection=not args.no_drift,
         baseline_day_type="all" if args.no_day_type else "weekday_weekend",
         special_dates=frozenset(pd.Timestamp(d) for d in args.special_dates),
     )
@@ -264,7 +267,7 @@ def main():
                             "local_ring_start_m", "local_ring_end_m", "local_dir_start_deg", "local_dir_end_deg",
                             "rsrp_mean", "sample_count", "dist_p90", "baseline_source", "band", "site_id",
                             "chs_quality", "chs_change", "anomaly_run_days", "cm_changes", "new_neighbor_cells",
-                            "radio_sample_ratio"]
+                            "radio_sample_ratio", "alert_kind", "ssi_cusum", "ref_ssi"]
                 if c in alerts.columns]
         alerts[cols].to_excel(os.path.join(args.out, "alerts.xlsx"), index=False)
     write_feedback_template(alerts, os.path.join(args.out, "phan_hoi_canh_bao.xlsx"), previous=fb)

@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from .baseline import compute_baseline, find_outlier_dates, peer_group_baseline, same_type_history
+from .drift import lagged_reference, pool_ring_direction, ssi_cusum
 from .config import CFSCDConfig
 from .detection import (
     compute_ssi,
@@ -208,7 +209,32 @@ class CoverageIntelligencePipeline:
         ssi_df = compute_ssi(ring_direction, eff_rd, cfg)
         ts_df = time_series_flags(scalar, eff_scalar, cfg)
         local_df = local_change_flags(ring_direction, eff_rd, cfg) if cfg.local_change else None
+        if local_df is not None and cfg.local_pool_days > 1:
+            # E3: bo cum tren ban do gop n ngay; dung khi ban do mot ngay khong
+            # du bang chung (o thua mau).
+            pooled = pool_ring_direction(ring_direction, cfg.local_pool_days,
+                                         by_day_type=cfg.baseline_day_type == "weekday_weekend")
+            pool_df = local_change_flags(pooled, eff_rd, cfg)
+            use_pool = pool_df["local_flag"] & ~local_df["local_flag"]
+            cols = list(pool_df.columns)
+            local_df.loc[use_pool, cols] = pool_df.loc[use_pool, cols]
+            local_df["local_pool_flag"] = pool_df["local_flag"]
         detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df)
+        ref_scalar = ref_direction = ref_rd = None
+        detection["drift_alert"] = False
+        if cfg.drift_detection:
+            # Nhom E: thay doi hinh dang tu tu (xem drift.py)
+            ref_scalar = lagged_reference(own_scalar, cfg, rebaseline_from)
+            ref_direction = lagged_reference(own_direction, cfg, rebaseline_from)
+            ref_rd = lagged_reference(own_rd, cfg, rebaseline_from)
+            cus = ssi_cusum(detection["ssi"], eff_rd.is_valid, cfg)
+            rssi = compute_ssi(ring_direction, ref_rd, cfg).rename(columns={"ssi": "ref_ssi", "ssi_flag": "ref_ssi_flag"})
+            rloc = local_change_flags(ring_direction, ref_rd, cfg).add_prefix("ref_")
+            detection = detection.join(cus).join(rssi[["ref_ssi", "ref_ssi_flag"]]).join(rloc)
+            detection["drift_votes"] = (detection["ssi_cusum_flag"].astype(int) + detection["ref_ssi_flag"].astype(int)
+                                        + detection["ref_local_flag"].fillna(False).astype(int))
+            detection["drift_alert"] = (detection["drift_votes"] >= cfg.drift_votes_required) & ~detection["is_anomaly"]
+            detection["is_anomaly"] = detection["is_anomaly"] | detection["drift_alert"]
         if not cfg.peer_shape_votes:
             # Baseline nhom peer: bo phieu hinh dang (SSI, cum cuc bo), chi giu
             # phieu muc (quy tac, chuoi thoi gian).
@@ -260,12 +286,31 @@ class CoverageIntelligencePipeline:
         # ===== Buoc 5: Phan tich nguyen nhan goc va de xuat (Root Cause Analysis) =====
         neighbors = build_neighbor_index(cells, cfg)
         anomaly_lookup = detection["is_anomaly"].to_dict()
-        alert_keys: List[tuple] = detection.index[detection["is_anomaly"]].tolist()
+        detection["drift_alert"] = detection["drift_alert"] & detection["is_anomaly"]
+        detection["alert_kind"] = np.where(detection["drift_alert"], "drift",
+                                           np.where(detection["is_anomaly"], "change", ""))
+        drift_keys = detection.index[detection["drift_alert"]].tolist()
+        alert_keys: List[tuple] = detection.index[detection["is_anomaly"] & ~detection["drift_alert"]].tolist()
         rca_df = diagnose_alerts(
             alert_keys, detection, scalar, direction, eff_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
             scalar_baseline=eff_scalar.median, cm_changes=cm_changes,
             ring_direction=ring_direction, rd_baseline=eff_rd,
         )
+        if drift_keys:
+            # Canh bao troi dan: chan doan so voi THAM CHIEU 4 tuan truoc (so voi
+            # baseline truot thi thay doi da bi "hap thu" nen dac trung rat nho).
+            det_ref = detection.copy()
+            ref_rule = rule_based_flags(scalar, ref_scalar, cfg)
+            for c in ref_rule.columns:
+                det_ref[c] = ref_rule[c]
+            for c in [c for c in detection.columns if c.startswith("ref_local_")]:
+                det_ref[c[len("ref_"):]] = detection[c]
+            rca_drift = diagnose_alerts(
+                drift_keys, det_ref, scalar, direction, ref_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
+                scalar_baseline=ref_scalar.median, cm_changes=cm_changes,
+                ring_direction=ring_direction, rd_baseline=ref_rd,
+            )
+            rca_df = pd.concat([rca_df, rca_drift], ignore_index=True)
 
         # ===== Buoc 6: Coverage Health Score =====
         # Luu y: compute_health_score tinh CHS cho TAT CA (cell, ngay) chu
@@ -295,6 +340,13 @@ class CoverageIntelligencePipeline:
         anomalies = detection[detection["is_anomaly"]].copy()
         if anomalies.empty:
             return pd.DataFrame()
+        if "drift_alert" in anomalies and anomalies["drift_alert"].any():
+            # Canh bao troi dan: vi tri suy giam lay tu cum so voi tham chieu.
+            dr = anomalies["drift_alert"].astype(bool)
+            for c in [c for c in anomalies.columns if c.startswith("ref_local_") and c != "ref_local_flag"]:
+                tgt = c[len("ref_"):]
+                if tgt in anomalies:
+                    anomalies.loc[dr, tgt] = anomalies.loc[dr, c]
         # Ghep CHS va mot so chi so Signal/Distance co ban (de hien thi
         # nhanh ma khong can tra cuu nguoc lai bang scalar/fingerprints).
         alerts = anomalies.join(chs_df).join(scalar[["rsrp_mean", "sample_count", "dist_p90"]])

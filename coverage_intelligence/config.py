@@ -207,6 +207,14 @@ class CFSCDConfig:
     # D1: "mean" = thanh phan tin hieu cua CHS theo RSRP trung binh (cu);
     # "time_share" = theo ty le thoi gian RSRP tot/kem, cong CQI, gioi han
     # cong suat UL va drop neu Fingerprint co cac cot do (du lieu that).
+    # ===== Nhom E - thay doi hinh dang tu tu (drift.py; mac dinh tat) =====
+    drift_detection: bool = False
+    reference_lag_days: int = 28          # tham chieu = baseline cua 4 tuan truoc
+    ssi_cusum_k: float = 0.5
+    ssi_cusum_h: float = 5.0
+    ssi_cusum_floor: float = 0.005        # san do dao dong SSI
+    drift_votes_required: int = 2         # trong 3: CUSUM-SSI, SSI tham chieu, cum tham chieu
+    local_pool_days: int = 1              # E3: gop n ngay cho bo cum (1 = tat)
     chs_quality_mode: str = "mean"
     chs_quality_weights: dict = field(
         default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
@@ -312,6 +320,9 @@ def real_data_config(
         baseline_day_type="weekday_weekend",
         persistence_days=2,
         chs_quality_mode="time_share",
+        # Nhom E: thay doi hinh dang tu tu
+        drift_detection=True,
+        local_pool_days=3,
     )
     params.update(overrides)
     return CFSCDConfig(**params)

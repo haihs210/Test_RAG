@@ -48,6 +48,14 @@ VARIANTS = {
                                  "baseline_day_type": "weekday_weekend"},
     "V10_V8_va_V9": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
                      "persistence_days": 2, "baseline_day_type": "weekday_weekend"},
+    # Nhom E (tren nen V10)
+    "V11_V10_gop_3_ngay": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                           "persistence_days": 2, "baseline_day_type": "weekday_weekend", "local_pool_days": 3},
+    "V12_V10_troi_dan": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                         "persistence_days": 2, "baseline_day_type": "weekday_weekend", "drift_detection": True},
+    "V13_V10_nhom_E": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
+                       "persistence_days": 2, "baseline_day_type": "weekday_weekend", "drift_detection": True,
+                       "local_pool_days": 3},
 }
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

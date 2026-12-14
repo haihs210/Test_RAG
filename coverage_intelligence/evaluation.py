@@ -5,7 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-KINDS = ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT", "OVERSHOOT", "NEIGHBOR_CHANGE"]
+KINDS = ["OUTAGE", "SHADOWING", "TILT_POWER_DRIFT", "AZIMUTH_DRIFT", "OVERSHOOT", "NEIGHBOR_CHANGE",
+         "AZIMUTH_CREEP", "SHADOW_GROWTH"]
+# RCA "dung" cho kich ban troi dan = nguyen nhan cung ban chat
+RCA_OK = {"AZIMUTH_CREEP": {"AZIMUTH_DRIFT"}, "SHADOW_GROWTH": {"SHADOWING"}}
 
 
 def _in_arc(bearing, start, end):
@@ -26,18 +29,23 @@ def score(result, cells, scenarios, n_days, warmup=15):
         if not specs:
             continue
         days_hit, days_tot, cells_hit, rca_ok, rca_n = 0, 0, 0, 0, 0
+        first = []
         for s in specs:
             d = det[(det.cell_id == s.cell_id) & (det.day >= s.start_day)]
             days_tot += len(d)
             days_hit += int(d["is_anomaly"].sum())
             a = alerts[(alerts.cell_id == s.cell_id) & (alerts.day >= s.start_day)] if not alerts.empty else alerts
             cells_hit += int(len(a) >= 3)
+            first.append(float(a["day"].min() - s.start_day) if len(a) else np.nan)
             if len(a) and "top_cause" in a:
-                rca_ok += int((a["top_cause"] == kind).sum())
+                rca_ok += int(a["top_cause"].isin(RCA_OK.get(kind, {kind})).sum())
                 rca_n += len(a)
         row[f"det_days_{kind}"] = days_hit / days_tot if days_tot else np.nan
         row[f"det_cells_{kind}"] = cells_hit / len(specs)
         row[f"rca_{kind}"] = rca_ok / rca_n if rca_n else np.nan
+        if kind in RCA_OK:
+            # so ngay tu khi bat dau troi den canh bao dau tien (trung vi; NaN = khong bat duoc)
+            row[f"first_day_{kind}"] = float(np.nanmedian(first)) if np.isfinite(first).any() else np.nan
     normal = det[~det.cell_id.isin(scen) & (det.day >= warmup)]
     row["fpr"] = float(normal["is_anomaly"].mean()) if len(normal) else np.nan
     we = normal["date"].dt.dayofweek >= 5
