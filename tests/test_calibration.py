@@ -49,3 +49,24 @@ def test_rows_without_baseline_or_data_are_ignored():
     cfg = real_data_config()
     new, rep = calibrate_thresholds(d, cfg)
     assert new == cfg and rep["so_cell_ngay_dung_hieu_chuan"].iloc[0] == 0
+
+
+def test_extreme_noise_hits_limit_and_is_flagged():
+    d = _det()
+    d["rsrp_drop_db"] = d["rsrp_drop_db"] * 20  # du lieu vo nghia
+    new, rep = calibrate_thresholds(d, real_data_config())
+    assert new.rule_rsrp_drop_db == 15.0
+    row = rep.set_index("tham_so").loc["rule_rsrp_drop_db"]
+    assert bool(row["cham_gioi_han"]) and "GIOI HAN" in row["ghi_chu"]
+
+
+def test_drift_thresholds_calibrated_separately():
+    d = _det()
+    rng = np.random.default_rng(1)
+    d["ssi_cusum"] = rng.exponential(3.0, len(d))
+    d["ref_ssi"] = 1 - rng.exponential(0.05, len(d))
+    cfg = real_data_config()
+    new, rep = calibrate_thresholds(d, cfg, target_rate=0.03)
+    assert new.ssi_cusum_h > cfg.ssi_cusum_h
+    assert new.ref_ssi_alert_threshold is not None and new.ref_ssi_alert_threshold < cfg.ssi_detrended_alert_threshold
+    assert abs((d["ref_ssi"] < new.ref_ssi_alert_threshold).mean() - 0.01) < 0.006

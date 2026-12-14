@@ -241,6 +241,23 @@ last longer than ~2 weeks, so daily SSI/local clusters stop alerting.
   evaluate with `--n-days 56`); `evaluation.RCA_OK` maps them to
   AZIMUTH_DRIFT / SHADOWING and reports `first_day_*`.
 
+### Scale (`run_batched`)
+
+HCM alone has ~26k 4G cells; the wide ring x direction table (408 bins) for
+all of them over 60 days does not fit in memory. `compute_baseline` and
+`peer_group_baseline` are vectorized per cell / per (peer group, date) and
+only `_mean/_density/_count` bin columns get baselines.
+`CoverageIntelligencePipeline.run_batched(provider, cells, ...)` runs steps
+3-5 per geographic batch (`spatial_batches`, whole sites, 3 km tiles) with
+peer stats computed once (bin table from a sample of <= 1000 cells per peer
+group) and CHS/alerts on the concatenated result; out-of-batch neighbours
+count as not anomalous for the wide-area check. Results match the unbatched
+run on synthetic data. ~5 MB RAM per cell (56 days, 34 rings, float32 via
+`aggregate.to_float32`), ~0.13 s per cell. `run_real_multiday.py
+--batch-size` (default 400) uses `aggregate.select_cells` + `finalize` as the
+provider. `calibration.LIMITS` caps tightening; a capped threshold means the
+data is too noisy (e.g. pseudo-days) and is flagged in the report.
+
 ### Dashboards
 
 `dashboard.build_dashboard` renders a full pipeline run (steps 1-6). The first

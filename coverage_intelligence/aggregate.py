@@ -184,6 +184,28 @@ def _hist_quantiles(h: pd.DataFrame, qs) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+def select_cells(p: PartialFingerprint, cell_ids) -> PartialFingerprint:
+    """Partial chi gom cac cell ``cell_ids`` (de ``finalize`` theo lo cell)."""
+    ids = set(map(str, cell_ids))
+
+    def f(t):
+        return None if t is None else t[t["cell_id"].astype(str).isin(ids)]
+
+    return PartialFingerprint(f(p.scalar), f(p.bins), f(p.rsrp_hist), f(p.dist_hist), p.dist_bin_m,
+                              kpi=f(p.kpi), radio=f(p.radio))
+
+
+def to_float32(fp: FingerprintTable) -> FingerprintTable:
+    """Ep cac bang o (direction, ring, ring_direction) ve float32 - giam mot
+    nua bo nho khi chay ca mang."""
+    for name in ["ring", "direction", "ring_direction"]:
+        t = getattr(fp, name)
+        cols = [c for c in t.columns if t[c].dtype == np.float64]
+        if cols:
+            setattr(fp, name, t.astype({c: np.float32 for c in cols}))
+    return fp
+
+
 def finalize(p: PartialFingerprint, cfg: CFSCDConfig) -> FingerprintTable:
     """Partial -> FingerprintTable (cung cot voi ``compute_fingerprints``)."""
     sc = p.scalar.set_index(_KEYS).sort_index()

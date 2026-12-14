@@ -18,13 +18,20 @@ lam dau vao cho LAN CHAY TIEP THEO qua tham so ``confirmed_incident_dates``
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set
 
 import numpy as np
 import pandas as pd
 
-from .baseline import compute_baseline, find_outlier_dates, peer_group_baseline, same_type_history
+from .baseline import (
+    compute_baseline,
+    find_outlier_dates,
+    peer_baseline_from_stats,
+    peer_group_baseline,
+    peer_group_stats,
+    same_type_history,
+)
 from .drift import lagged_reference, pool_ring_direction, ssi_cusum
 from .config import CFSCDConfig
 from .detection import (
@@ -61,6 +68,36 @@ class PipelineResult:
         ``health_score.aggregate_health_score`` de biet chi tiet cong thuc.
         """
         return aggregate_health_score(self.chs, self.fingerprints.scalar, self.cells, level_col)
+
+
+def spatial_batches(cells: pd.DataFrame, batch_size: int, tile_m: float = 3000.0) -> List[List[str]]:
+    """Chia cell thanh cac lo ~``batch_size`` cell, moi lo la vung dia ly
+    lien tuc: xep tram theo o vuong ``tile_m`` (thu tu ran - hang chan trai
+    sang phai, hang le phai sang trai), cat lien tiep, khong tach mot tram."""
+    c = cells.dropna(subset=["x_m", "y_m"]) if {"x_m", "y_m"} <= set(cells.columns) else cells.assign(x_m=0.0, y_m=0.0)
+    sites = c.groupby("site_id").agg(x=("x_m", "first"), y=("y_m", "first"), n=("cell_id", "size"))
+    tx = np.floor(sites["x"] / tile_m).astype(int)
+    ty = np.floor(sites["y"] / tile_m).astype(int)
+    order = ty * 1_000_000 + np.where(ty % 2 == 0, tx, -tx)
+    sites = sites.assign(o=order).sort_values(["o", "x", "y"])
+    by_site = c.groupby("site_id")["cell_id"].apply(list)
+    batches, cur = [], []
+    for site in sites.index:
+        cur.extend(by_site[site])
+        if len(cur) >= batch_size:
+            batches.append(cur)
+            cur = []
+    if cur:
+        batches.append(cur)
+    missing = sorted(set(cells["cell_id"]) - set(c["cell_id"]))
+    if missing:
+        batches.append(missing)
+    return batches
+
+
+def _baseline_cols(wide: pd.DataFrame) -> pd.DataFrame:
+    """Cot cua bang o can tinh baseline: _mean, _density, _count."""
+    return wide[[c for c in wide.columns if c.endswith(("_mean", "_density", "_count"))]]
 
 
 def _apply_special_and_persistence(detection: pd.DataFrame, cfg: CFSCDConfig) -> None:
@@ -161,6 +198,10 @@ class CoverageIntelligencePipeline:
         confirmed_incident_dates: Optional[Dict[str, Set]] = None,
         cm_changes: Optional[pd.DataFrame] = None,
         rebaseline_from: Optional[Dict[str, pd.Timestamp]] = None,
+        peer_stats: Optional[Dict[str, tuple]] = None,
+        neighbor_anomaly: Optional[Dict[tuple, bool]] = None,
+        first_seen: Optional[pd.Series] = None,
+        compute_chs: bool = True,
     ) -> PipelineResult:
         """Chay Buoc 3-6 tu ``FingerprintTable`` da tinh san - dung cho du
         lieu that nhieu ngay (``aggregate.finalize`` / ``concat_fingerprints``),
@@ -191,14 +232,24 @@ class CoverageIntelligencePipeline:
                 old_days = all_dates.loc[(all_dates["cell_id"] == cid) & (all_dates["date"] < d_from), "date"]
                 confirmed_incident_dates.setdefault(cid, set()).update(old_days)
         excluded = find_outlier_dates(scalar, cfg, confirmed_incident_dates)
+        # Baseline cua bang o chi can mean/density/count (cac buoc sau khong
+        # dung confidence/calls) - giam bo nho/thoi gian khi co hang tram o.
+        dir_b = _baseline_cols(direction)
+        rd_b = _baseline_cols(ring_direction)
         own_scalar = compute_baseline(scalar, cfg, excluded)
-        own_direction = compute_baseline(direction, cfg, excluded)
-        own_rd = compute_baseline(ring_direction, cfg, excluded)
+        own_direction = compute_baseline(dir_b, cfg, excluded)
+        own_rd = compute_baseline(rd_b, cfg, excluded)
 
         peer_map = cells.set_index("cell_id")["peer_group"]
-        peer_scalar = peer_group_baseline(scalar, peer_map, cfg)
-        peer_direction = peer_group_baseline(direction, peer_map, cfg)
-        peer_rd = peer_group_baseline(ring_direction, peer_map, cfg)
+        if peer_stats is not None:
+            # Chay theo lo: thong ke nhom peer da tinh truoc tren toan mang.
+            peer_scalar = peer_baseline_from_stats(scalar.index, scalar.columns, peer_map, peer_stats["scalar"])
+            peer_direction = peer_baseline_from_stats(dir_b.index, dir_b.columns, peer_map, peer_stats["direction"])
+            peer_rd = peer_baseline_from_stats(rd_b.index, rd_b.columns, peer_map, peer_stats["ring_direction"])
+        else:
+            peer_scalar = peer_group_baseline(scalar, peer_map, cfg)
+            peer_direction = peer_group_baseline(dir_b, peer_map, cfg)
+            peer_rd = peer_group_baseline(rd_b, peer_map, cfg)
 
         eff_scalar = merge_baselines(own_scalar, peer_scalar)
         eff_direction = merge_baselines(own_direction, peer_direction)
@@ -228,8 +279,13 @@ class CoverageIntelligencePipeline:
             ref_direction = lagged_reference(own_direction, cfg, rebaseline_from)
             ref_rd = lagged_reference(own_rd, cfg, rebaseline_from)
             cus = ssi_cusum(detection["ssi"], eff_rd.is_valid, cfg)
-            rssi = compute_ssi(ring_direction, ref_rd, cfg).rename(columns={"ssi": "ref_ssi", "ssi_flag": "ref_ssi_flag"})
-            rloc = local_change_flags(ring_direction, ref_rd, cfg).add_prefix("ref_")
+            ref_cfg = replace(cfg, **{k: v for k, v in {
+                ("ssi_detrended_alert_threshold" if cfg.ssi_mode == "detrended" else "ssi_alert_threshold"):
+                    cfg.ref_ssi_alert_threshold,
+                "local_min_drop_db": cfg.ref_local_min_drop_db}.items() if v is not None})
+            rssi = compute_ssi(ring_direction, ref_rd, ref_cfg).rename(
+                columns={"ssi": "ref_ssi", "ssi_flag": "ref_ssi_flag"})
+            rloc = local_change_flags(ring_direction, ref_rd, ref_cfg).add_prefix("ref_")
             detection = detection.join(cus).join(rssi[["ref_ssi", "ref_ssi_flag"]]).join(rloc)
             detection["drift_votes"] = (detection["ssi_cusum_flag"].astype(int) + detection["ref_ssi_flag"].astype(int)
                                         + detection["ref_local_flag"].fillna(False).astype(int))
@@ -285,7 +341,8 @@ class CoverageIntelligencePipeline:
 
         # ===== Buoc 5: Phan tich nguyen nhan goc va de xuat (Root Cause Analysis) =====
         neighbors = build_neighbor_index(cells, cfg)
-        anomaly_lookup = detection["is_anomaly"].to_dict()
+        anomaly_lookup = dict(neighbor_anomaly or {})
+        anomaly_lookup.update(detection["is_anomaly"].to_dict())
         detection["drift_alert"] = detection["drift_alert"] & detection["is_anomaly"]
         detection["alert_kind"] = np.where(detection["drift_alert"], "drift",
                                            np.where(detection["is_anomaly"], "change", ""))
@@ -294,7 +351,7 @@ class CoverageIntelligencePipeline:
         rca_df = diagnose_alerts(
             alert_keys, detection, scalar, direction, eff_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
             scalar_baseline=eff_scalar.median, cm_changes=cm_changes,
-            ring_direction=ring_direction, rd_baseline=eff_rd,
+            ring_direction=ring_direction, rd_baseline=eff_rd, first_seen=first_seen,
         )
         if drift_keys:
             # Canh bao troi dan: chan doan so voi THAM CHIEU 4 tuan truoc (so voi
@@ -308,7 +365,7 @@ class CoverageIntelligencePipeline:
             rca_drift = diagnose_alerts(
                 drift_keys, det_ref, scalar, direction, ref_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
                 scalar_baseline=ref_scalar.median, cm_changes=cm_changes,
-                ring_direction=ring_direction, rd_baseline=ref_rd,
+                ring_direction=ring_direction, rd_baseline=ref_rd, first_seen=first_seen,
             )
             rca_df = pd.concat([rca_df, rca_drift], ignore_index=True)
 
@@ -316,6 +373,11 @@ class CoverageIntelligencePipeline:
         # Luu y: compute_health_score tinh CHS cho TAT CA (cell, ngay) chu
         # khong chi nhung dong bat thuong - de co the ve bieu do xu huong
         # CHS lien tuc theo thoi gian cho moi cell.
+        if not compute_chs:
+            # Chay theo lo: CHS (can trung vi luu luong toan mang) va bang canh
+            # bao duoc tinh sau khi gop moi lo (``run_batched``).
+            return PipelineResult(fingerprints=fp, detection=detection, rca=rca_df, chs=pd.DataFrame(),
+                                  alerts=pd.DataFrame(), cells=cells)
         chs_df = compute_health_score(scalar, detection, rca_df, cfg)
 
         # Ghep tat ca lai thanh bang canh bao cuoi cung (chi gom cac dong
@@ -323,6 +385,86 @@ class CoverageIntelligencePipeline:
         alerts = self._build_alert_table(detection, rca_df, chs_df, scalar, cells)
 
         return PipelineResult(fingerprints=fp, detection=detection, rca=rca_df, chs=chs_df, alerts=alerts, cells=cells)
+
+    def run_batched(
+        self,
+        provider,
+        cells: pd.DataFrame,
+        alarms: Optional[pd.DataFrame] = None,
+        confirmed_incident_dates: Optional[Dict[str, Set]] = None,
+        cm_changes: Optional[pd.DataFrame] = None,
+        rebaseline_from: Optional[Dict[str, pd.Timestamp]] = None,
+        batch_size: int = 1500,
+        peer_sample_per_group: int = 1000,
+        log=None,
+    ) -> PipelineResult:
+        """Chay Buoc 3-6 theo LO CELL de khong phai giu ca mang trong bo nho.
+
+        ``provider(cell_ids) -> FingerprintTable`` tra van tay cua mot lo cell
+        (vd. ``aggregate.finalize`` tren partial da loc theo cell). Moi lo la
+        mot vung dia ly lien tuc (``spatial_batches``) de cell lan can phan
+        lon nam cung lo (RCA "dien rong"); lan can o lo khac coi nhu khong
+        bat thuong. Hai luot:
+
+        1. Lay bang scalar va direction cua toan mang (nho) va bang vong x
+           huong cua mot MAU toi da ``peer_sample_per_group`` cell moi nhom
+           peer -> thong ke baseline nhom peer (trung vi cheo cung ngay).
+        2. Tung lo: baseline rieng, phat hien, RCA. Cuoi cung tinh CHS (can
+           trung vi luu luong toan mang) va bang canh bao tren toan bo.
+        Ket qua ``fingerprints.ring_direction`` chi giu cac cell co canh bao
+        (cho dashboard).
+        """
+        cfg = self.cfg
+        say = log or (lambda *_: None)
+        batches = spatial_batches(cells, batch_size)
+        peer_map = cells.set_index("cell_id")["peer_group"]
+        rng = np.random.default_rng(0)
+        sample = set()
+        for _, g in cells.groupby("peer_group"):
+            ids = g["cell_id"].to_numpy()
+            sample.update(ids if len(ids) <= peer_sample_per_group else rng.choice(ids, peer_sample_per_group, replace=False))
+
+        scal, dirs, rd_s, meta = [], [], [], None
+        for i, b in enumerate(batches):
+            fp = provider(b)
+            meta = fp
+            scal.append(fp.scalar)
+            dirs.append(_baseline_cols(fp.direction))
+            keep = fp.ring_direction.index.get_level_values("cell_id").isin(list(sample))
+            rd_s.append(_baseline_cols(fp.ring_direction)[keep])
+            say(f"      luot 1, lo {i + 1}/{len(batches)}: {len(b)} cell")
+        scalar_all = pd.concat(scal).sort_index()
+        direction_all = pd.concat(dirs).sort_index()
+        peer_stats = {"scalar": peer_group_stats(scalar_all, peer_map, cfg),
+                      "direction": peer_group_stats(direction_all, peer_map, cfg),
+                      "ring_direction": peer_group_stats(pd.concat(rd_s), peer_map, cfg)}
+        del rd_s, dirs
+        first_seen = scalar_all.reset_index().groupby("cell_id")["date"].min()
+
+        dets, rcas, rd_keep = [], [], []
+        for i, b in enumerate(batches):
+            fp = provider(b)
+            r = self.run_from_fingerprints(
+                fp, cells, alarms, confirmed_incident_dates, cm_changes, rebaseline_from,
+                peer_stats=peer_stats, first_seen=first_seen, compute_chs=False)
+            dets.append(r.detection)
+            if not r.rca.empty:
+                rcas.append(r.rca)
+            alert_cells = r.detection.index[r.detection["is_anomaly"]].get_level_values("cell_id").unique()
+            rd = fp.ring_direction
+            rd_keep.append(rd[rd.index.get_level_values("cell_id").isin(alert_cells)][
+                [c for c in rd.columns if c.endswith(("_mean", "_density", "_count"))]])
+            say(f"      luot 2, lo {i + 1}/{len(batches)}: {int(r.detection['is_anomaly'].sum())} canh bao")
+        detection = pd.concat(dets).sort_index()
+        rca_df = pd.concat(rcas, ignore_index=True) if rcas else pd.DataFrame()
+        chs_df = compute_health_score(scalar_all, detection, rca_df, cfg)
+        alerts = self._build_alert_table(detection, rca_df, chs_df, scalar_all, cells)
+        fp_out = FingerprintTable(scalar=scalar_all, ring=pd.DataFrame(), direction=pd.DataFrame(),
+                                  grid=pd.DataFrame(), ring_direction=pd.concat(rd_keep).sort_index() if rd_keep else
+                                  pd.DataFrame(), n_rings=meta.n_rings, n_directions=meta.n_directions,
+                                  n_grid_x=meta.n_grid_x, n_grid_y=meta.n_grid_y, weight_cap_s=meta.weight_cap_s)
+        return PipelineResult(fingerprints=fp_out, detection=detection, rca=rca_df, chs=chs_df, alerts=alerts,
+                              cells=cells)
 
     @staticmethod
     def _build_alert_table(

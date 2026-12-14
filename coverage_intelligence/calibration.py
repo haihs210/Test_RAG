@@ -30,6 +30,24 @@ def _q(s: pd.Series, q: float) -> float:
     return float(np.quantile(s, q)) if len(s) else np.nan
 
 
+# Gioi han siet nguong: vuot qua nghia la du lieu qua nhieu de hieu chuan
+# (vd. ngay gia 6 phut, qua it mau), khong phai mang that su dao dong nhu vay.
+LIMITS = {
+    "rule_rsrp_drop_db": 15.0,
+    "rule_radius_change_pct": 1.0,
+    "rule_sample_drop_pct": 0.95,
+    "ssi_alert_threshold": 0.80,
+    "ssi_detrended_alert_threshold": 0.50,
+    "ref_ssi_alert_threshold": 0.40,
+    "ewma_z_threshold": 8.0,
+    "cusum_h": 20.0,
+    "stl_z_threshold": 8.0,
+    "local_min_drop_db": 10.0,
+    "ref_local_min_drop_db": 12.0,
+    "ssi_cusum_h": 25.0,
+}
+
+
 def calibrate_thresholds(
     detection: pd.DataFrame, cfg: CFSCDConfig, target_rate: float = 0.02
 ) -> Tuple[CFSCDConfig, pd.DataFrame]:
@@ -47,13 +65,20 @@ def calibrate_thresholds(
     rows, new = [], {}
 
     def tighten(param, current, proposed, higher_is_stricter, note):
+        limit = LIMITS.get(param)
+        capped = False
         if np.isnan(proposed):
             value = current
         else:
             value = max(current, proposed) if higher_is_stricter else min(current, proposed)
+            if limit is not None and ((higher_is_stricter and value > limit) or (not higher_is_stricter and value < limit)):
+                # Du lieu qua nhieu (vd. qua it mau/ngay): khong siet vuot gioi han
+                # hop ly - bao de ky su xem lai thay vi dat nguong vo nghia.
+                value, capped = limit, True
         new[param] = value
         rows.append({"tham_so": param, "gia_tri_cu": current, "de_xuat_theo_du_lieu": proposed,
-                     "gia_tri_moi": value, "ghi_chu": note})
+                     "gia_tri_moi": value, "cham_gioi_han": capped,
+                     "ghi_chu": note + (" - CHAM GIOI HAN: du lieu qua nhieu, can xem lai" if capped else "")})
 
     # Rule-based: 3 phep thu OR -> moi phep thu ~ target/3
     t3 = target_rate / 3
@@ -75,6 +100,18 @@ def calibrate_thresholds(
         score = (-d["local_drop_db"]).where(d["local_n_bins"] >= cfg.local_min_cluster_bins).fillna(0.0)
         tighten("local_min_drop_db", cfg.local_min_drop_db, _q(score, 1 - target_rate), True,
                 "Muc giam trung binh cua cum (dB)")
+
+    # Kenh so voi tham chieu 4 tuan (nhom E): nguong rieng
+    if cfg.drift_detection:
+        if "ssi_cusum" in d:
+            tighten("ssi_cusum_h", cfg.ssi_cusum_h, _q(d["ssi_cusum"].fillna(0), 1 - t3), True, "CUSUM tren SSI")
+        if "ref_ssi" in d:
+            cur = cfg.ref_ssi_alert_threshold if cfg.ref_ssi_alert_threshold is not None else getattr(cfg, ssi_param)
+            tighten("ref_ssi_alert_threshold", cur, _q(d["ref_ssi"], t3), False, "SSI so voi 4 tuan truoc")
+        if "ref_local_drop_db" in d:
+            cur = cfg.ref_local_min_drop_db if cfg.ref_local_min_drop_db is not None else cfg.local_min_drop_db
+            score = (-d["ref_local_drop_db"]).where(d["ref_local_n_bins"] >= cfg.local_min_cluster_bins).fillna(0.0)
+            tighten("ref_local_min_drop_db", cur, _q(score, 1 - t3), True, "Cum suy giam so voi 4 tuan truoc (dB)")
 
     report = pd.DataFrame(rows)
     report["ty_le_muc_tieu"] = target_rate

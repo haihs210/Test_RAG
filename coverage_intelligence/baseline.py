@@ -34,6 +34,11 @@ def _day_type(dates) -> np.ndarray:
     return (pd.DatetimeIndex(dates).dayofweek >= 5).astype(int)
 
 
+def _day_numbers(dates) -> np.ndarray:
+    """So thu tu ngay (int) - so sanh khoang cach ngay nhanh hon Timestamp."""
+    return np.asarray(dates).astype("datetime64[D]").astype(np.int64)
+
+
 def _window_idx(dates: np.ndarray, i: int, excl_mask: np.ndarray, day_type: np.ndarray, cfg: CFSCDConfig,
                 allow_fallback: bool = True) -> np.ndarray:
     """Chi so cac ngay lich su dung lam baseline cho ngay ``i``.
@@ -48,10 +53,10 @@ def _window_idx(dates: np.ndarray, i: int, excl_mask: np.ndarray, day_type: np.n
     idx = np.arange(start, i)
     idx = idx[~excl_mask[idx]]
     if cfg.baseline_day_type == "weekday_weekend":
-        d = pd.DatetimeIndex(dates)
+        dn = _day_numbers(dates)
         cand = np.arange(0, i)
         cand = cand[(~excl_mask[cand]) & (day_type[cand] == day_type[i])
-                    & ((d[i] - d[cand]).days <= cfg.baseline_lookback_days)]
+                    & ((dn[i] - dn[cand]) <= cfg.baseline_lookback_days)]
         cand = cand[-cfg.baseline_window_days:]
         need = min(cfg.min_baseline_days, cfg.baseline_min_same_type_days)
         if cand.shape[0] >= need:
@@ -84,16 +89,15 @@ def same_type_history(index: pd.MultiIndex, excluded_dates: Optional[Dict[str, S
     excluded_dates = excluded_dates or {}
     out = pd.Series(0, index=index, dtype=int)
     df = pd.DataFrame(index=index).reset_index()
-    for cell_id, sub in df.groupby("cell_id"):
-        dates = pd.DatetimeIndex(sub["date"]).sort_values()
+    for cell_id, pos in df.groupby("cell_id", sort=False).indices.items():
+        pos = pos[np.argsort(df["date"].to_numpy()[pos], kind="stable")]
+        dates = pd.DatetimeIndex(df["date"].to_numpy()[pos])
         dt = _day_type(dates)
+        dn = _day_numbers(dates)
         ex = np.array([d in excluded_dates.get(cell_id, set()) for d in dates.to_numpy()], dtype=bool) | _special_mask(dates, cfg)
-        cnt = np.zeros(len(dates), dtype=int)
-        for i in range(len(dates)):
-            prev = np.arange(i)
-            ok = (~ex[prev]) & (dt[prev] == dt[i]) & ((dates[i] - dates[prev]).days <= cfg.baseline_lookback_days)
-            cnt[i] = int(ok.sum())
-        out.loc[list(zip([cell_id] * len(dates), dates))] = cnt
+        ok = (~ex)[None, :] & (dt[None, :] == dt[:, None]) & ((dn[:, None] - dn[None, :]) <= cfg.baseline_lookback_days)
+        ok &= np.tri(len(dates), k=-1, dtype=bool)  # chi cac ngay TRUOC
+        out.iloc[pos] = ok.sum(axis=1)
     return out
 
 
@@ -202,42 +206,54 @@ def compute_baseline(
     # 3 bang ket qua, cung hinh dang voi bang dau vao: median_out/mad_out
     # chua gia tri trung vi/MAD cho tung (cell,ngay,cot); valid_out la co
     # danh dau baseline da du tin cay hay chua.
-    median_out = pd.DataFrame(index=wide.index, columns=wide.columns, dtype=float)
-    mad_out = pd.DataFrame(index=wide.index, columns=wide.columns, dtype=float)
-    valid_out = pd.Series(False, index=wide.index)
+    # Vector hoa theo tung cell: voi moi ngay i lay chi so cac ngay trong cua
+    # so (``_window_idx``), xep thanh mang 3 chieu (so_ngay x do_dai_cua_so x
+    # so_cot, phan thieu = NaN) roi tinh trung vi/MAD MOT LAN cho ca cell.
+    # Ket qua giong het cach tinh tung dong truoc day nhung nhanh hon nhieu.
+    out_dtype = np.float32 if all(np.dtype(t) == np.float32 for t in wide.dtypes) else np.float64
+    n_rows, n_cols = wide.shape
+    med_arr = np.full((n_rows, n_cols), np.nan, dtype=out_dtype)
+    mad_arr = np.full((n_rows, n_cols), np.nan, dtype=out_dtype)
+    valid_arr = np.zeros(n_rows, dtype=bool)
+    all_values = wide.to_numpy(dtype=out_dtype)
+    dates_all = wide.index.get_level_values("date").to_numpy()
 
-    for cell_id, sub in wide.groupby(level=0):
-        sub = sub.droplevel(0).sort_index()
-        dates = sub.index.to_numpy()
-        values = sub.to_numpy(dtype=float)  # ma tran (so_ngay x so_cot) cua rieng cell nay
+    for cell_id, pos in wide.groupby(level=0, sort=False).indices.items():
+        pos = pos[np.argsort(dates_all[pos], kind="stable")]
+        dates = dates_all[pos]
+        values = all_values[pos]  # ma tran (so_ngay x so_cot) cua rieng cell nay
         cell_excluded = excluded_dates.get(cell_id, set())
         # Mang boolean danh dau ngay nao cua cell nay nam trong danh sach bi loai.
         excl_mask = np.array([d in cell_excluded for d in dates], dtype=bool) | _special_mask(dates, cfg)
         day_type = _day_type(dates)
-
+        windows = []
+        rows_ok = []
         for i in range(len(dates)):
             # cac ngay TRUOC ngay i trong cua so (cung loai ngay neu cau hinh),
             # da bo ngay bi loai (ngoai lai/su co/ngay dac biet)
             idx = _window_idx(dates, i, excl_mask, day_type, cfg)
-            row_key = (cell_id, dates[i])
-            if idx.shape[0] < _min_days(idx, i, day_type, cfg):
-                # Khong du ngay "sach" trong cua so -> khong tinh baseline
-                # cho ngay nay, valid_out giu nguyen gia tri mac dinh False.
-                continue
-            window = values[idx]  # du lieu cac ngay "sach" trong cua so, cho TAT CA cac cot cung luc
-            with warnings.catch_warnings():
-                # Mot so o ring/direction/grid co the toan NaN trong ca cua
-                # so (vi khong co mau UE Report nao roi vao o do trong suot
-                # giai doan nay) - day la tinh huong binh thuong (du lieu
-                # thua), nen tat canh bao RuntimeWarning cua numpy thay vi
-                # de no lam nhieu log.
-                warnings.simplefilter("ignore", category=RuntimeWarning)
-                med = np.nanmedian(window, axis=0)  # trung vi tung cot (bo qua NaN)
-                mad = np.nanmedian(np.abs(window - med), axis=0) * cfg.mad_scale
-            median_out.loc[row_key] = med
-            mad_out.loc[row_key] = mad
-            valid_out.loc[row_key] = True
+            if idx.shape[0] >= _min_days(idx, i, day_type, cfg):
+                windows.append(idx)
+                rows_ok.append(i)
+        if not rows_ok:
+            continue
+        w_len = max(len(w) for w in windows)
+        stack = np.full((len(rows_ok), w_len, n_cols), np.nan, dtype=out_dtype)
+        for k, w in enumerate(windows):
+            stack[k, : len(w)] = values[w]
+        with warnings.catch_warnings():
+            # O toan NaN trong ca cua so (khong co mau) la binh thuong.
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            med = np.nanmedian(stack, axis=1)
+            mad = np.nanmedian(np.abs(stack - med[:, None, :]), axis=1) * cfg.mad_scale
+        tgt = pos[np.array(rows_ok)]
+        med_arr[tgt] = med
+        mad_arr[tgt] = mad
+        valid_arr[tgt] = True
 
+    median_out = pd.DataFrame(med_arr, index=wide.index, columns=wide.columns)
+    mad_out = pd.DataFrame(mad_arr, index=wide.index, columns=wide.columns)
+    valid_out = pd.Series(valid_arr, index=wide.index)
     return BaselineResult(median=median_out, mad=mad_out, is_valid=valid_out)
 
 
@@ -259,33 +275,44 @@ def peer_group_baseline(
     """
     # Ghep them cot "peer_group" (vi du: band+tech) vao bang dac trung, de
     # co the gom nhom theo (peer_group, ngay) thay vi theo tung cell.
-    df = wide.join(cell_to_peer_group.rename("peer_group"))
-    median_out = pd.DataFrame(index=wide.index, columns=wide.columns, dtype=float)
-    mad_out = pd.DataFrame(index=wide.index, columns=wide.columns, dtype=float)
-    valid_out = pd.Series(False, index=wide.index)
+    stats = peer_group_stats(wide, cell_to_peer_group, cfg)
+    return peer_baseline_from_stats(wide.index, wide.columns, cell_to_peer_group, stats)
 
-    # Voi moi (nhom peer, ngay), gom TAT CA cac cell trong nhom do o ngay
-    # do lai thanh mot "mau" chung, roi tinh trung vi/MAD tren mau chung
-    # nay - ket qua giong nhau cho MOI cell trong cung nhom/ngay (vi
-    # baseline nay khong phan biet tung cell rieng le, ma dai dien cho ca
-    # nhom).
-    for (peer_group, date), sub in df.groupby(["peer_group", df.index.get_level_values("date")]):
-        feature_cols = wide.columns
-        values = sub[feature_cols].to_numpy(dtype=float)
-        if values.shape[0] < cfg.min_baseline_days:
-            # So luong cell trong nhom peer (cung ngay) qua it -> khong du
-            # tin cay de lam "mat bang chung", bo qua to hop (peer_group, ngay) nay.
+
+def peer_group_stats(wide: pd.DataFrame, cell_to_peer_group: pd.Series, cfg: CFSCDConfig):
+    """Trung vi/MAD theo (nhom peer, ngay) - bang nho, tinh MOT lan cho toan
+    mang (hoac mot mau cell moi nhom khi chay theo lo). Nhom/ngay co it hon
+    ``min_baseline_days`` cell bi bo qua."""
+    peer = cell_to_peer_group.reindex(wide.index.get_level_values("cell_id")).to_numpy()
+    dates = wide.index.get_level_values("date").to_numpy()
+    dt = np.float32 if all(np.dtype(t) == np.float32 for t in wide.dtypes) else np.float64
+    values = wide.to_numpy(dtype=dt)
+    keys, meds, mads = [], [], []
+    key_df = pd.DataFrame({"peer": peer, "date": dates})
+    for (pg, d), pos in key_df.groupby(["peer", "date"], sort=False).indices.items():
+        if len(pos) < cfg.min_baseline_days:
             continue
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
-            med = np.nanmedian(values, axis=0)
-            mad = np.nanmedian(np.abs(values - med), axis=0) * cfg.mad_scale
-        # Gan CUNG mot gia tri baseline (med, mad) cho MOI cell trong nhom
-        # peer o ngay nay.
-        for cell_id in sub.index.get_level_values("cell_id"):
-            row_key = (cell_id, date)
-            median_out.loc[row_key] = med
-            mad_out.loc[row_key] = mad
-            valid_out.loc[row_key] = True
+            med = np.nanmedian(values[pos], axis=0)
+            mad = np.nanmedian(np.abs(values[pos] - med), axis=0) * cfg.mad_scale
+        keys.append((pg, d))
+        meds.append(med)
+        mads.append(mad)
+    idx = pd.MultiIndex.from_tuples(keys, names=["peer_group", "date"]) if keys else pd.MultiIndex.from_arrays(
+        [[], []], names=["peer_group", "date"])
+    return (pd.DataFrame(np.array(meds, dtype=dt).reshape(len(keys), wide.shape[1]), index=idx, columns=wide.columns),
+            pd.DataFrame(np.array(mads, dtype=dt).reshape(len(keys), wide.shape[1]), index=idx, columns=wide.columns))
 
+
+def peer_baseline_from_stats(index: pd.MultiIndex, columns, cell_to_peer_group: pd.Series, stats) -> BaselineResult:
+    """Gan bang (nhom peer, ngay) cho tung (cell, ngay)."""
+    med_t, mad_t = stats
+    peer = cell_to_peer_group.reindex(index.get_level_values("cell_id")).to_numpy()
+    key = pd.MultiIndex.from_arrays([peer, index.get_level_values("date")], names=["peer_group", "date"])
+    median_out = med_t.reindex(columns=columns).reindex(key)
+    mad_out = mad_t.reindex(columns=columns).reindex(key)
+    valid_out = pd.Series(key.isin(med_t.index), index=index)
+    median_out.index = index
+    mad_out.index = index
     return BaselineResult(median=median_out, mad=mad_out, is_valid=valid_out)

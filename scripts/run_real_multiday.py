@@ -52,6 +52,8 @@ from coverage_intelligence.aggregate import (  # noqa: E402
     partial_fingerprint,
     partial_kpi,
     partial_radio,
+    select_cells,
+    to_float32,
 )
 from coverage_intelligence.calibration import calibrate_thresholds  # noqa: E402
 from coverage_intelligence.config import real_data_config  # noqa: E402
@@ -166,6 +168,8 @@ def main():
                     help="CSV lich su thay doi cau hinh: cell_id, changed_at, parameter[, old_value, new_value]")
     ap.add_argument("--feedback", nargs="*", default=[], help="File phan hoi da dien tu cac lan chay truoc")
     ap.add_argument("--no-day-type", action="store_true", help="Baseline khong tach ngay thuong/cuoi tuan")
+    ap.add_argument("--batch-size", type=int, default=400,
+                    help="So cell moi lo khi chay ca mang (~5 MB bo nho/cell voi 56 ngay); 0 = khong chia lo")
     ap.add_argument("--no-drift", action="store_true",
                     help="Tat phat hien thay doi hinh dang tu tu (so voi 4 tuan truoc, CUSUM tren SSI)")
     ap.add_argument("--persistence-days", type=int, default=2,
@@ -213,18 +217,28 @@ def main():
         partials.append(p)
 
     log("[2/4] Cong cac file theo ngay va tinh Fingerprint...")
-    fp = finalize(merge(partials), cfg)
-    days = sorted(fp.scalar.index.get_level_values("date").unique())
-    log(f"      -> {len(days)} ngay ({days[0]:%Y-%m-%d} .. {days[-1]:%Y-%m-%d}), "
-        f"{fp.scalar.index.get_level_values('cell_id').nunique()} cell")
-    fp.scalar.reset_index().to_csv(os.path.join(args.out, "fingerprint_daily_scalar.csv"), index=False)
+    merged = merge(partials)
+    del partials
+    all_cells = merged.scalar["cell_id"].astype(str).unique()
+    days = sorted(pd.to_datetime(merged.scalar["date"]).unique())
+    log(f"      -> {len(days)} ngay ({days[0]:%Y-%m-%d} .. {days[-1]:%Y-%m-%d}), {len(all_cells)} cell")
+    batched = args.batch_size > 0 and len(all_cells) > args.batch_size
+    if batched:
+        # Ca mang (vd. ~26 nghin cell HCM x 30-60 ngay) khong vua bo nho neu
+        # tinh mot lan: Fingerprint duoc tinh theo lo cell, khi can.
+        def provider(ids):
+            return to_float32(finalize(select_cells(merged, ids), cfg))
+        fp = None
+        log(f"      chay theo lo {args.batch_size} cell (vung dia ly lien tuc)")
+    else:
+        fp = to_float32(finalize(merged, cfg))
     if len(days) < args.min_baseline_days + 1:
         log(f"      CANH BAO: chi co {len(days)} ngay, can it nhat {args.min_baseline_days + 1} ngay de co "
             f"baseline rieng; cac cell se chi dung baseline nhom peer hoac khong duoc danh gia.")
 
     log("[3/4] Baseline -> Phat hien -> RCA -> CHS...")
     cells = build_cells_table(cell_config)
-    cells = cells[cells["cell_id"].isin(fp.scalar.index.get_level_values("cell_id").unique())].reset_index(drop=True)
+    cells = cells[cells["cell_id"].isin(all_cells)].reset_index(drop=True)
     alarms = None
     if args.alarms:
         alarms = pd.read_csv(args.alarms, parse_dates=["raised_at", "cleared_at"])
@@ -243,19 +257,32 @@ def main():
             f"khoi baseline; {len(eff.rebaseline_from)} cell lay chuan moi")
     run_kw = dict(confirmed_incident_dates=eff.confirmed_incident_dates, cm_changes=cm,
                   rebaseline_from=eff.rebaseline_from)
-    res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms, **run_kw)
+    def run(cfg_):
+        pipe = CoverageIntelligencePipeline(cfg_)
+        if batched:
+            return pipe.run_batched(provider, cells, alarms, batch_size=args.batch_size, log=log, **run_kw)
+        return pipe.run_from_fingerprints(fp, cells, alarms, **run_kw)
+
+    res = run(cfg)
     if not args.no_auto_calibrate:
         cfg, calib = calibrate_thresholds(res.detection, cfg, args.target_rate)
         calib.to_csv(os.path.join(args.out, "calibration_report.csv"), index=False, encoding="utf-8-sig")
         before = int(res.detection["is_anomaly"].sum())
-        res = CoverageIntelligencePipeline(cfg).run_from_fingerprints(fp, cells, alarms, **run_kw)
+        res = run(cfg)
         log(f"      tu hieu chuan nguong (muc tieu {args.target_rate:.0%} cell-ngay moi bo phat hien): "
             f"canh bao {before} -> {int(res.detection['is_anomaly'].sum())}")
         for _, r in calib.iterrows():
             if r["gia_tri_moi"] != r["gia_tri_cu"]:
-                log(f"         - {r['tham_so']}: {r['gia_tri_cu']:.3f} -> {r['gia_tri_moi']:.3f}")
+                log(f"         - {r['tham_so']}: {r['gia_tri_cu']:.3f} -> {r['gia_tri_moi']:.3f}"
+                    + ("  (CHAM GIOI HAN - du lieu qua nhieu, can xem lai)" if r.get("cham_gioi_han") else ""))
+    if "drift_alert" in res.detection:
+        n_dr = int(res.detection["drift_alert"].sum())
+        log(f"      kenh so voi 4 tuan truoc: {n_dr} canh bao "
+            f"({n_dr / max(len(res.detection), 1):.2%} cell-ngay); can >= {cfg.reference_lag_days + cfg.min_baseline_days} "
+            f"ngay du lieu moi hoat dong")
 
     log("[4/4] Xuat ket qua...")
+    res.fingerprints.scalar.reset_index().to_csv(os.path.join(args.out, "fingerprint_daily_scalar.csv"), index=False)
     res.detection.reset_index().to_csv(os.path.join(args.out, "detection_all.csv"), index=False)
     res.chs.reset_index().to_csv(os.path.join(args.out, "chs.csv"), index=False)
     alerts = res.alerts

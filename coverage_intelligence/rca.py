@@ -306,6 +306,7 @@ def diagnose_alerts(
     cm_changes: Optional[pd.DataFrame] = None,
     ring_direction: Optional[pd.DataFrame] = None,
     rd_baseline: Optional[EffectiveBaseline] = None,
+    first_seen: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """Ham chinh cua buoc 5: nhan danh sach cac (cell, ngay) da bi danh
     dau bat thuong o buoc 4 (``alert_keys``), tra ve MOT bang ket qua chan
@@ -322,7 +323,9 @@ def diagnose_alerts(
     dens_cols = [f"dir_{i}_density" for i in range(n_dirs)]
 
     # D2: cell xuat hien LAN DAU sau ngay dau ky du lieu = tram/cell moi.
-    first_seen = scalar.reset_index().groupby("cell_id")["date"].min() if len(scalar) else pd.Series(dtype="datetime64[ns]")
+    if first_seen is None:
+        first_seen = scalar.reset_index().groupby("cell_id")["date"].min() if len(scalar) else pd.Series(
+            dtype="datetime64[ns]")
     d0 = first_seen.min() if len(first_seen) else None
     cm = None
     if cm_changes is not None and len(cm_changes):

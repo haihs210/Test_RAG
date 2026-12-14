@@ -181,6 +181,27 @@ pipeline downstream of feature extraction operate on a table sized
 network-wide detection tractable, and it's a property of the algorithm's
 design, not something added here.
 
+## Real-data operation (groups A-E)
+
+`config.real_data_config()` turns on everything built after running on real
+Mentor logs: cleaning and hotspot capping, time-weighted 3-layer
+fingerprints with 50 m rings, detrended SSI plus local drop clusters,
+weekday/weekend baselines, 2-of-3-day persistence, 7-cause RCA (with ENM CM
+changes), split CHS, and drift detection against a 4-week-old reference.
+
+```bash
+# Many days of logs for a whole city: per-file cache, cell batches, auto-calibration
+python scripts/run_real_multiday.py "logs/*.txt.gz" --cell-config cell.xlsx --out out_md/ \
+    --hours 17-21 --batch-size 400 --cm-changes cm.csv --feedback phan_hoi_canh_bao.xlsx
+# One log (snapshot): fingerprints + quality dashboard
+python scripts/run_real_data_demo.py log.txt.gz --cell-config cell.xlsx --out out_real/
+python scripts/build_real_dashboard.py out_real/ --azimuth out_real/azimuth_audit.xlsx
+```
+
+Each run writes `phan_hoi_canh_bao.xlsx` for engineers; feed the filled file
+back with `--feedback` (confirmed incidents leave the baseline, intended
+changes become the new normal). Drift detection needs >= 35 days of data.
+
 ## Tuning
 
 All thresholds live in `coverage_intelligence/config.py`

@@ -214,6 +214,10 @@ class CFSCDConfig:
     ssi_cusum_h: float = 5.0
     ssi_cusum_floor: float = 0.005        # san do dao dong SSI
     drift_votes_required: int = 2         # trong 3: CUSUM-SSI, SSI tham chieu, cum tham chieu
+    # Nguong rieng cho so sanh voi tham chieu 4 tuan (None = dung chung nguong
+    # hang ngay); tu hieu chuan dat rieng vi khac biet sau 4 tuan tu nhien lon hon.
+    ref_ssi_alert_threshold: Optional[float] = None
+    ref_local_min_drop_db: Optional[float] = None
     local_pool_days: int = 1              # E3: gop n ngay cho bo cum (1 = tat)
     chs_quality_mode: str = "mean"
     chs_quality_weights: dict = field(

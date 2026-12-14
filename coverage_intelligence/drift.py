@@ -104,19 +104,35 @@ def pool_ring_direction(rd: pd.DataFrame, days: int, by_day_type: bool = False) 
     count_cols = [c[: -len("_mean")] + "_count" for c in mean_cols]
     dens_cols = [c[: -len("_mean")] + "_density" for c in mean_cols]
     rd = rd.sort_index()
-    out = rd.copy()
+    m_all = rd[mean_cols].to_numpy(dtype=float)
+    c_all = np.nan_to_num(rd[count_cols].to_numpy(dtype=float))
+    has_dens = set(dens_cols) <= set(rd.columns)
+    d_all = rd[dens_cols].to_numpy(dtype=float) if has_dens else None
+    m_out = np.full_like(m_all, np.nan)
+    c_out = np.zeros_like(c_all)
+    d_out = np.full_like(d_all, np.nan) if has_dens else None
     keys = [rd.index.get_level_values(0)]
     if by_day_type:
         keys.append(pd.DatetimeIndex(rd.index.get_level_values("date")).dayofweek >= 5)
-    for _, sub in rd.groupby(keys):
-        m = sub[mean_cols].to_numpy(float)
-        c = np.nan_to_num(sub[count_cols].to_numpy(float))
-        mc = np.nan_to_num(m) * c
-        csum = pd.DataFrame(c).rolling(days, min_periods=1).sum().to_numpy()
-        msum = pd.DataFrame(mc).rolling(days, min_periods=1).sum().to_numpy()
+    mc_all = np.nan_to_num(m_all) * c_all
+    for pos in pd.DataFrame({f"k{i}": k for i, k in enumerate(keys)}).groupby(
+            [f"k{i}" for i in range(len(keys))], sort=False).indices.values():
+        pos = np.sort(pos)  # rd da sap xep theo (cell, ngay)
+        # tong truot n dong (cumsum - cumsum lui n dong)
+        cs_c = np.cumsum(c_all[pos], axis=0)
+        cs_m = np.cumsum(mc_all[pos], axis=0)
+        csum = cs_c.copy()
+        msum = cs_m.copy()
+        csum[days:] -= cs_c[:-days]
+        msum[days:] -= cs_m[:-days]
         with np.errstate(invalid="ignore", divide="ignore"):
-            out.loc[sub.index, mean_cols] = np.where(csum > 0, msum / csum, np.nan)
-        out.loc[sub.index, count_cols] = csum
-        if set(dens_cols) <= set(rd.columns):
-            out.loc[sub.index, dens_cols] = sub[dens_cols].rolling(days, min_periods=1).mean().to_numpy()
+            m_out[pos] = np.where(csum > 0, msum / csum, np.nan)
+        c_out[pos] = csum
+        if has_dens:
+            d_out[pos] = pd.DataFrame(d_all[pos]).rolling(days, min_periods=1).mean().to_numpy()
+    out = rd.copy()
+    out[mean_cols] = m_out.astype(rd[mean_cols[0]].dtype if len(mean_cols) else float)
+    out[count_cols] = c_out
+    if has_dens:
+        out[dens_cols] = d_out
     return out
