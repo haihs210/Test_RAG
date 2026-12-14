@@ -20,8 +20,15 @@ pip install -r requirements.txt
 python scripts/run_demo.py --n-cells 120 --n-days 35 --samples-per-cell-day 1500 --out out/
 
 # Real Mentor export -> Coverage Fingerprint only (steps 1-2; see "Two data modes" below)
-python scripts/run_real_data_demo.py path/to/raw_mentor.txt \
+python scripts/run_real_data_demo.py path/to/raw_mentor.txt.gz \
     --cell-config path/to/cell_config.xlsx --out out_real/
+
+# Real Mentor logs over many days -> full steps 1-6 (per-file cache, auto-calibrated thresholds)
+python scripts/run_real_multiday.py "logs/*.txt.gz" --cell-config cell_config.xlsx --out out_real_multiday/
+
+# Azimuth audit (serving direction vs declared azimuth) -> Excel
+python scripts/azimuth_audit.py path/to/raw_mentor.txt.gz --cell-config path/to/cell_config.xlsx \
+    --out out_real/azimuth_audit.xlsx
 
 # Tests
 python -m pytest tests/ -q
@@ -64,6 +71,54 @@ independent producers build that shape:
   extraction (steps 1-2), not baseline/detection/RCA/CHS - those need the
   same export repeated daily and concatenated.
 
+### Real-data ingestion and cleaning (`mentor_log.py`)
+
+`read_mentor_power_log` streams the raw log (`.txt`/`.txt.gz`) in chunks,
+reading only the needed columns, into a long table (one row per measured
+cell per POWER record) with `weight_s` (seconds the record represents),
+`report_type` (`Value 0`), `location_profile`, `is_static`, `pci`. A 1-hour
+HCM log (5.3M rows) loads in ~1 min / ~1 GB; reading it whole with
+`pd.read_csv` used to run out of memory. `load_mentor_power_measurements`
+now routes through it (same output columns, no cleaning).
+`clean_measurements` applies the A3 rules (drop `Weight`=0, `Unidentified`,
+NR legs, SECONDARY with RSRQ <= -19.5 dB) and returns a per-rule report;
+`limit_hotspots` flags/caps coordinates that >= 50 distinct calls were
+geolocated onto (A4; default policy `cap`, 20 calls per (point, cell)).
+`loader_cell_config.load_cell_config_xlsx` resolves column names by alias
+(old and new export formats) and attaches `attrs["quality_report"]`.
+`config.real_data_config()` builds the whole real-data config: rings 50 m to
+1500 m then 2/3/5 km, Grid cell = ring step over +/-1500 m stored sparse
+(`FingerprintTable.grid_long`, samples outside the grid dropped instead of
+clipped), time weights `weight_s` capped at p99 and bin confidence by
+distinct `call_index` (B1). All of these are opt-in `CFSCDConfig` fields
+whose defaults keep the synthetic path unchanged. `read_mentor_log` reads
+POWER plus KPI records (CQI, PUSCH SINR, UL Pwr Restrict Rate, DROP,
+DISTANCE) in one pass. `real_fingerprints.py` builds the `serving`
+(ACTIVE+SECONDARY), `serving_outdoor` and `radio` (+CANDIDATE) layers
+(B2/B4), physical features (B5: path-loss fit on TA distance - Mentor X/Y
+distance barely correlates with TA, r~0.06 pooled - serving direction vs
+declared azimuth, geolocation quality) and uplink/experience KPIs per cell
+and per ring x direction bin (B6). `scripts/eval_direction_resolution.py`
+compares direction sector widths by split-half noise and injected-drop
+detection. `azimuth_audit.py` is an analysis tool outside the 7-step
+pipeline.
+
+### Multi-day real data (`aggregate.py`, `calibration.py`)
+
+A full day of HCM logs is ~100M+ measurements, too big to hold at once, so
+`aggregate.partial_fingerprint` reduces each log file to additive stats
+(per-bin weight/RSRP sums, row and call counts, 1 dB RSRP and 5 m distance
+histograms); `merge` adds files, `finalize` produces a `FingerprintTable`
+identical to `compute_fingerprints` (dist_p90 within half a 5 m bin; calls
+spanning two files counted twice). `weight_cap_s` must be fixed across files.
+`CoverageIntelligencePipeline.run_from_fingerprints` runs steps 3-6 on it.
+`calibration.calibrate_thresholds` sets detector thresholds from the run's
+own score quantiles so each detector fires ~`target_rate` of cell-days,
+only ever tightening the configured values - synthetic-calibrated defaults
+flag a large share of real cell-days. `scripts/run_real_multiday.py` wires
+it together (cache keyed on file name/size/mtime + settings; hidden
+`--simulate-days-minutes` splits one log into pseudo-days for smoke tests).
+
 ### The 7-step pipeline (`pipeline.py` orchestrates all of it)
 
 1-2. `features.compute_fingerprints` bins UE Report rows into a
@@ -86,7 +141,18 @@ independent producers build that shape:
 4. `detection.py` runs three independent detectors (rule-based, Spatial
    Similarity Index on the `ring_direction` map, EWMA+CUSUM+trend-residual
    time series) and combines them via `ensemble_vote` - an alert requires
-   `cfg.ensemble_votes_required` (default 2/3) methods to agree.
+   `cfg.ensemble_votes_required` (default 2/3) methods to agree. Opt-in
+   group C options (off by default, on in `real_data_config`):
+   `ssi_mode="detrended"` (per-ring mean removed before the SSI
+   correlation; own threshold `ssi_detrended_alert_threshold`),
+   `local_change` (`local_change_flags`: per-bin z vs baseline median/MAD,
+   connected clusters on the ring x circular-direction grid, reports where
+   the drop is), `shape_votes="separate"` (SSI and local cluster vote
+   separately, 2 of 4 - lets shape-only changes such as azimuth drift
+   alert) and `outage_bypass_sample_drop`. `scripts/eval_detection_variants.py`
+   compares variants on synthetic data; detrending alone hurts
+   TILT_POWER_DRIFT (radial change), so don't enable it without
+   `local_change`.
 5. `rca.py` scores each alert against a small hand-written pattern table
    (`_score_patterns`) using the *sign* of `radius_change_signed` (shrink =
    tilt/power drift, growth = overshoot) and direction-bin
@@ -94,6 +160,9 @@ independent producers build that shape:
    only degrading = shadowing), then boosts matching causes with any
    corroborating Alarm and de-prioritizes per-cell causes when neighbor
    cells show correlated anomalies (`spatial_scope = "wide-area"`).
+   Causes are ranked on unclipped raw scores (`_score_patterns` returns them
+   under `"_raw"`); clipped scores tied at 1.0 used to hand overshoot alerts
+   to azimuth drift.
 6. `health_score.py` combines 5 weighted components into `chs` (0-100) and
    an Excellent/Good/Warning/Critical class, aggregatable up
    `cells[level_col]` (e.g. `province`) traffic-weighted.
@@ -114,6 +183,128 @@ default to ~50m rings pushed the synthetic false-positive-rate test from
 `CFSCDConfig(ring_edges_m=...)` locally, justified by the real script's much
 higher per-cell sample density (candidate-cell readings + geometric
 distance from real site coords).
+
+### Group D: real-data operation (opt-in, on in `real_data_config`)
+
+- Mentor timestamps are UTC ms; `mentor_log.UTC_OFFSET_HOURS = 7` converts
+  them to Vietnam local time, so `date` and `--hours` follow local days.
+- `baseline_day_type="weekday_weekend"`: `baseline._window_idx` builds each
+  day's baseline from same-type days (weekday vs Sat/Sun) within
+  `baseline_lookback_days`, needing `baseline_min_same_type_days`; outlier
+  detection skips days without enough same-type history (falling back to all
+  days there excluded whole weekends). In this mode EWMA/STL run on the
+  deviation from the day-type baseline. `special_dates` are excluded from
+  baselines and never alert (except outage bypass).
+- `persistence_days=k`: alert only with >= k anomalous days in the last k+1
+  data days (`pipeline._apply_special_and_persistence`; keeps
+  `is_anomaly_raw`, `anomaly_run_days`). Synthetic OVERSHOOT cells only have 3
+  days of data, so persistence drops them below the 3-alert cell metric.
+- CHS: `chs_quality_mode="time_share"` uses `health_score.quality_score`
+  (time share of good/poor RSRP + CQI + UL restrict + drop when the
+  fingerprint has KPI columns), shared with `snapshot_dashboard`. Outputs add
+  `chs_quality` (current absolute quality) and `chs_change` (other 4
+  components); the dashboard lists chronically poor cells by `chs_quality`.
+- RCA adds NEIGHBOR_CHANGE (serving area taken by a neighbour/new site:
+  density moves inward / samples drop while per ring x direction bin RSRP is
+  unchanged - `bin_abs_delta_db`, `mean_dist_shift`, `mass_shift`; radio-layer
+  sample ratio and cells first seen nearby in the last 10 days add evidence)
+  and UL_INTERFERENCE (KPI deltas vs baseline). `cm_changes` (cell_id,
+  changed_at, parameter, ...) boosts causes by parameter keyword (`CM_BOOST`).
+- Multi-day partials carry additive KPI (`partial_kpi`) and radio-layer
+  totals (`partial_radio`); cache version 2.
+- `feedback.py`: per-episode Excel for engineers (`write_feedback_template`),
+  read back with `read_feedback` -> `feedback_effects` (confirmed incidents
+  excluded from baseline; "intended change" re-baselines the cell from that
+  date and mutes it for `min_baseline_days`).
+- Synthetic: opt-in `extra_kinds=("NEIGHBOR_CHANGE",)` and `weekend_effect`
+  (`run_demo.py --realistic`, `eval_detection_variants.py --extra-kinds
+  NEIGHBOR_CHANGE --weekend-effect`); defaults keep the 5 original scenarios.
+
+### Group E: gradual shape change (`drift.py`, opt-in, on in `real_data_config`)
+
+The 14-day rolling baseline absorbs slow shape changes (antenna creeping a
+few degrees a day, growing obstruction), and also absorbs step changes that
+last longer than ~2 weeks, so daily SSI/local clusters stop alerting.
+- E1 `ssi_cusum`: one-sided CUSUM of (cell's normal SSI - SSI) / scale; normal
+  level and scale from that cell's SSI in [t-35, t-7) days (floor 0.005).
+- E2 `lagged_reference`: reference = own baseline at t - `reference_lag_days`
+  (28, a multiple of 7 so the day type matches); SSI and local clusters vs the
+  reference (`ref_ssi`, `ref_local_*`). Invalid before an "intended change".
+- Drift channel: `drift_votes` = E1 + ref SSI + ref cluster; `drift_alert`
+  when >= `drift_votes_required` (2) and the normal vote didn't fire; still
+  goes through persistence. RCA for drift-only alerts runs against the
+  reference baselines; alert location comes from `ref_local_*`;
+  `alert_kind` = "change"/"drift".
+- E3 `local_pool_days` (3): local clusters also on a count-weighted pool of
+  the last n same-day-type days; used when the 1-day map doesn't flag.
+- Synthetic opt-in kinds AZIMUTH_CREEP and SHADOW_GROWTH (start days 10-16;
+  evaluate with `--n-days 56`); `evaluation.RCA_OK` maps them to
+  AZIMUTH_DRIFT / SHADOWING and reports `first_day_*`.
+
+### Group F: extra votes (`detection.py`, opt-in, on in `real_data_config`)
+
+Added after a per-day miss analysis on synthetic data (4 seeds, 56 days):
+- F1 `radial_profile_flags` (`radial_profile`): rings split at the baseline's
+  traffic median into near/far zones; votes when either zone's RSRP drops
+  >= `radial_min_drop_db` (3) or far-minus-near changes by that much (z >= 3
+  from bin MADs). Tilt-down/power drop leaves the cell-wide mean RSRP flat
+  (edge UEs move to other cells; surviving far samples stay strong) and
+  detrended SSI removes per-ring change, so before F1 only the local cluster
+  saw it. Normal cells: |zone change| <= ~1.6 dB. Tilt 77% -> 97%.
+- F2 `sample_shift_flags` (`sample_shift`): clusters of bins that lost
+  >= 50% of their expected sample share (Poisson z <= -3, >= 10% of baseline
+  mass) while the remaining samples' RSRP did not drop - another cell/site
+  took the area. Neighbor change 39% -> 96%. Such alerts get
+  `alert_class="info"` (top cause NEIGHBOR_CHANGE) and are counted separately
+  on the dashboard.
+- Both also run against the 4-week reference and add to `drift_votes`
+  (still >= 2); RCA maps `ref_radial_*`/`ref_shift_*` for drift alerts and
+  uses radial/shift evidence (radial boosts TILT_POWER_DRIFT unless samples
+  collapsed; radial damps NEIGHBOR_CHANGE).
+- F3 `peer_persistence_bypass_radius` (0.5): a cell on the peer baseline whose
+  radius exceeds peers by >= 50% with the rule vote alerts without waiting for
+  persistence (`peer_bypass`; normal cells vs peers stay within +/-10%).
+  Overshoot 67% -> 100%. `peer_bypass_new_cells_only` (on in
+  `real_data_config`) limits it to cells first seen after the period start:
+  real cells' radius vs peers spreads widely (4.5% of pseudo-day cell-days).
+- `calibration` also tightens `radial_min_drop_db` and `shift_min_mass`
+  (daily and 4-week-reference scores; limits 10 dB / 0.5).
+- F4 `evaluation.significant_day`: gradual scenarios also scored from the
+  day the change is large enough (shadow >= 6 dB, rotation >= 15 deg):
+  `det_days_sig_*`, `first_day_sig_*`.
+FPR stays 0.0% (weekend 0.1%); variants V14-V16 in `eval_detection_variants.py`.
+
+### Scale (`run_batched`)
+
+HCM alone has ~26k 4G cells; the wide ring x direction table (408 bins) for
+all of them over 60 days does not fit in memory. `compute_baseline` and
+`peer_group_baseline` are vectorized per cell / per (peer group, date) and
+only `_mean/_density/_count` bin columns get baselines.
+`CoverageIntelligencePipeline.run_batched(provider, cells, ...)` runs steps
+3-5 per geographic batch (`spatial_batches`, whole sites, 3 km tiles) with
+peer stats computed once (bin table from a sample of <= 1000 cells per peer
+group) and CHS/alerts on the concatenated result; out-of-batch neighbours
+count as not anomalous for the wide-area check. Results match the unbatched
+run on synthetic data. ~5 MB RAM per cell (56 days, 34 rings, float32 via
+`aggregate.to_float32`), ~0.13 s per cell. `run_real_multiday.py
+--batch-size` (default 400) uses `aggregate.select_cells` + `finalize` as the
+provider. `calibration.LIMITS` caps tightening; a capped threshold means the
+data is too noisy (e.g. pseudo-days) and is flagged in the report.
+
+### Dashboards
+
+`dashboard.build_dashboard` renders a full pipeline run (steps 1-6). The first
+`min_baseline_days` of the period are a warm-up (old cells have no own
+baseline, only peer): shaded on charts and kept out of the priority/alert
+tables, except OVERSHOOT, which is meant to be caught via peer comparison.
+KPI cards show alerting cells, incident episodes (`alert_episodes`: same-cell
+alert days <= 3 days apart; "info" episodes separate) and cell-days; the
+detector chart counts episodes, not cell-days (long incidents inflate the latter).
+`peer_shape_votes=False` (drop shape votes under peer baseline) was tried and
+rejected: it kills OVERSHOOT detection (100% -> 0%). `snapshot_dashboard.py`
+(+ `scripts/build_real_dashboard.py`) renders a single real log without
+history: an absolute quality score (40% signal, 20% CQI, 20% UL restrict,
+20% drop) and rule-based issue tags, not CHS.
 
 ### Real-data visualization (`real_data_viz.py`)
 

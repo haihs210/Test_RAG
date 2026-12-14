@@ -13,7 +13,7 @@ logic.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 
 @dataclass
@@ -56,6 +56,25 @@ class CFSCDConfig:
     # khi phan tich.
     confidence_half_count: float = 5.0
 
+    # ===== Tuy chon cho du lieu Mentor that (mac dinh = hanh vi cu) =====
+    # Luoi: "clip" (cu) don mau nam ngoai pham vi luoi vao o vien; "drop"
+    # bo mau do khoi Grid Feature (van tinh vao Ring/Direction).
+    grid_outside: str = "clip"
+    # True: Grid Feature luu dang THUA (moi o co du lieu la mot dong trong
+    # ``FingerprintTable.grid_long``) thay vi bang rong - can khi luoi min
+    # (o 50 m x pham vi 1.500 m = 3.600 o moi cell).
+    grid_sparse: bool = False
+    # B1 - trong so thoi gian: ten cot trong so (vi du ``weight_s``, so giay
+    # ma moi phep do dai dien). None = moi dong co trong so bang nhau (cu).
+    weight_col: Optional[str] = None
+    # Tran trong so (giay). None = lay phan vi ``weight_cap_quantile`` cua
+    # chinh du lieu dau vao (mac dinh p99), tranh de UE dung yen goi lau ap dao.
+    weight_cap_s: Optional[float] = None
+    weight_cap_quantile: float = 0.99
+    # B1 - do tin cay theo so CUOC GOI khac nhau trong o (cot ``calls_col``,
+    # vi du ``call_index``) thay vi so dong. None = dem theo dong (cu).
+    calls_col: Optional[str] = None
+
     # Nguong phan loai chat luong tin hieu (don vi dBm) dung cho Signal
     # Feature: mau co RSRP >= rsrp_good_dbm duoc tinh la "tot"; mau co
     # RSRP <= rsrp_poor_dbm duoc tinh la "kem". Day cung la 2 moc dung de
@@ -88,6 +107,9 @@ class CFSCDConfig:
     # Canh bao neu ban kinh hieu dung (dist_p90) thay doi (tang hoac
     # giam) >= 30% so voi baseline.
     rule_radius_change_pct: float = 0.30    # rule-based: effective radius change
+    # San mau so (m) khi tinh ty le doi ban kinh: tranh ty le khong lo khi
+    # dist_p90 baseline chi vai met (cell it mau). 0 = khong san (cu).
+    radius_change_floor_m: float = 0.0
     # Canh bao kieu "mat song" (outage-style): so luong mau do (sample
     # count) sut giam >= 60% so voi baseline - dau hieu dac trung cua su
     # co mat nguon/mat song RRU.
@@ -125,6 +147,110 @@ class CFSCDConfig:
     # gia, vi chi mot phuong phap bao dong rieng le co the la nhieu/sai.
     ensemble_votes_required: int = 2  # out of {rule, ssi, time-series}
 
+    # ===== Nhom C - cai tien phat hien (mac dinh = hanh vi cu) =====
+    # C1a: "raw" = SSI tren ma tran Ring x Direction tho (cu); "detrended" =
+    # tru muc trung binh cua TUNG ring (co trong so density baseline) o ca
+    # hien tai va baseline truoc khi tinh tuong quan, de xu huong suy hao
+    # theo khoang cach khong lan at hinh dang theo huong.
+    ssi_mode: str = "raw"
+    # Nguong canh bao rieng cho SSI bo xu huong (phan phoi khac SSI tho).
+    # Hieu chuan tren mo phong (80 cell x 35 ngay, 2 seed): SSI bo xu huong cua
+    # cell binh thuong co p0,1% = 0,967 -> nguong 0,965. Can hieu chuan lai
+    # tren du lieu that nhieu ngay.
+    ssi_detrended_alert_threshold: float = 0.965
+    # C1b: phat hien CUM o suy giam cuc bo (z-score tung o so voi baseline
+    # median/MAD theo ngay, gom o lien ke tren luoi ring x huong vong tron).
+    local_change: bool = False
+    local_z_threshold: float = 3.0       # o "suy giam" khi z <= -nguong
+    local_min_cluster_bins: int = 2      # so o toi thieu cua mot cum
+    local_min_drop_db: float = 4.0       # muc giam trung binh toi thieu cua cum
+    local_min_count: int = 5             # o can >= so mau nay (hien tai va baseline)
+    local_mad_floor_db: float = 1.5      # san MAD (dB) tranh z qua lon khi baseline qua phang
+    # C2: phieu "hinh dang" = ssi_flag HOAC local_flag (khi local_change bat).
+    # Outage di thang (khong qua bo phieu) khi so mau sut >= nguong nay
+    # (None = tat).
+    outage_bypass_sample_drop: Optional[float] = None
+    # C2: "shape" = SSI va cum cuc bo gop thanh MOT phieu (bo phieu 2/3 tren
+    # rule, shape, time-series); "separate" = hai phieu rieng (bo phieu
+    # ``ensemble_votes_required`` tren 4 phuong phap) - cho phep canh bao
+    # bien dong chi thay doi HINH DANG (vi du lech azimuth: RSRP trung binh
+    # khong doi nen rule va time-series khong bat) khi CA HAI bo phat hien
+    # hinh dang cung dong y.
+    shape_votes: str = "shape"
+    # Khong danh gia (cell, ngay) co it hon so cuoc goi nay (can cot
+    # ``n_calls`` trong Fingerprint - du lieu that). None = khong chan.
+    min_calls_for_detection: Optional[int] = None
+    # Khi (cell, ngay) dang dung baseline NHOM PEER (cell chua du lich su),
+    # co cho phieu HINH DANG (SSI, cum cuc bo) duoc tinh khong. So hinh dang
+    # vung phu cua mot cell voi trung vi cac cell KHAC HUONG la vo nghia, nen
+    # tat (False) tranh canh bao hang loat trong nhung ngay dau, NHUNG lam mat
+    # kha nang phat hien Overshoot o tram moi (mo phong: 100% -> 0%), nen mac
+    # dinh van bat (True) o moi cau hinh.
+    peer_shape_votes: bool = True
+
+    # ===== Nhom D - van hanh tren du lieu that (mac dinh = hanh vi cu) =====
+    # D3a: "all" = baseline tu moi ngay truoc do (cu); "weekday_weekend" =
+    # chi so voi cac ngay CUNG LOAI (ngay thuong voi ngay thuong, T7/CN voi
+    # T7/CN) trong ``baseline_lookback_days`` ngay gan nhat; khong du
+    # ``min_baseline_days`` ngay cung loai thi dung moi ngay.
+    baseline_day_type: str = "all"
+    baseline_lookback_days: int = 49
+    # so ngay CUNG LOAI toi thieu (cuoi tuan chi 2 ngay/tuan nen thap hon
+    # min_baseline_days)
+    baseline_min_same_type_days: int = 3
+    # D3b: ngay dac biet (le, Tet, su kien dong nguoi): khong dua vao baseline
+    # va khong canh bao (tru mat song di thang). Tap cac pd.Timestamp ngay.
+    special_dates: frozenset = frozenset()
+    # D3c: canh bao chi khi bat thuong >= so ngay lien tiep nay (ngay co du
+    # lieu cua cell, cach nhau <= 2 ngay). 1 = tat. Mat song khong can cho.
+    persistence_days: int = 1
+    # D1: "mean" = thanh phan tin hieu cua CHS theo RSRP trung binh (cu);
+    # "time_share" = theo ty le thoi gian RSRP tot/kem, cong CQI, gioi han
+    # cong suat UL va drop neu Fingerprint co cac cot do (du lieu that).
+    # ===== Nhom E - thay doi hinh dang tu tu (drift.py; mac dinh tat) =====
+    drift_detection: bool = False
+    reference_lag_days: int = 28          # tham chieu = baseline cua 4 tuan truoc
+    ssi_cusum_k: float = 0.5
+    ssi_cusum_h: float = 5.0
+    ssi_cusum_floor: float = 0.005        # san do dao dong SSI
+    drift_votes_required: int = 2         # trong 3: CUSUM-SSI, SSI tham chieu, cum tham chieu
+    # Nguong rieng cho so sanh voi tham chieu 4 tuan (None = dung chung nguong
+    # hang ngay); tu hieu chuan dat rieng vi khac biet sau 4 tuan tu nhien lon hon.
+    ref_ssi_alert_threshold: Optional[float] = None
+    ref_local_min_drop_db: Optional[float] = None
+    local_pool_days: int = 1              # E3: gop n ngay cho bo cum (1 = tat)
+
+    # ===== Nhom F - bo sung phieu (mac dinh tat) =====
+    # F1: phieu "ho so theo khoang cach" - RSRP vung GAN / vung XA (moi vung
+    # nua luu luong baseline) giam so voi baseline, hoac chenh lech xa - gan
+    # doi (tilt cup / cong suat giam: RSRP trung binh toan cell gan nhu khong
+    # doi vi UE o ria chuyen sang cell khac; SSI bo xu huong loai mat thay doi
+    # theo ring). Mo phong, cell binh thuong: |chenh lech| <= 1,6 dB.
+    radial_profile: bool = False
+    radial_min_drop_db: float = 3.0
+    radial_z_threshold: float = 3.0
+    # F2: phieu "dich chuyen mau" - cum o mat >= shift_min_loss ty trong mau
+    # (Poisson z <= -shift_z_threshold) trong khi RSRP cac mau con lai KHONG
+    # giam (> -shift_max_rsrp_drop_db): luu luong bi tram/cell khac lay, song
+    # cua cell khong doi (tram moi chiem vung) - loai "thong tin", khong phai su co.
+    sample_shift: bool = False
+    shift_min_loss: float = 0.5
+    shift_z_threshold: float = 3.0
+    shift_max_rsrp_drop_db: float = 3.0
+    shift_min_mass: float = 0.10          # ty trong mau baseline toi thieu cua cum
+    # F3: cell dang so voi nhom peer (tram moi) ma ban kinh lon hon peer >=
+    # nguong nay va quy tac da bao -> canh bao ngay, khong cho xac nhan nhieu
+    # ngay (None = tat). Cell binh thuong so voi peer: |ban kinh| < 0,1.
+    peer_persistence_bypass_radius: Optional[float] = None
+    # Chi ap dung F3 cho cell XUAT HIEN SAU ngay dau cua ky du lieu (tram moi
+    # that). Du lieu that: ban kinh cac cell binh thuong lech nhom peer rat
+    # rong (mat do tram khac nhau), nen khong ap dung cho cell co tu dau ky.
+    peer_bypass_new_cells_only: bool = False
+    chs_quality_mode: str = "mean"
+    chs_quality_weights: dict = field(
+        default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
+    )
+
     # ===== Phan tich nguyen nhan goc - Root Cause Analysis (Buoc 5) =====
     # So luong cell lan can (gan nhat ve mat dia ly) duoc xem xet khi tinh
     # ty le tuong quan bat thuong (dung de phan biet su co cuc bo voi su
@@ -157,3 +283,82 @@ class CFSCDConfig:
     chs_excellent: float = 85.0
     chs_good: float = 70.0
     chs_warning: float = 50.0  # below this -> Critical
+
+
+def real_data_ring_edges(
+    fine_step_m: float = 50.0,
+    fine_until_m: float = 1500.0,
+    coarse_edges_m=(2000.0, 3000.0, 5000.0),
+) -> List[float]:
+    """Mep vong cho du lieu Mentor that (B3).
+
+    Vong deu ``fine_step_m`` (mac dinh 50 m) tu 0 toi ``fine_until_m``
+    (mac dinh 1.500 m); sau moc do mat do mau thua dan nen cac vong duoc
+    noi rong theo ``coarse_edges_m``. Moi vong deu duoc chia du 12 huong
+    (``n_direction_sectors``), ke ca cac vong gan tram.
+
+    Khong dung lam mac dinh cua ``CFSCDConfig`` - xem ghi chu o
+    ``ring_edges_m`` va CLAUDE.md (vong min lam tang bao dong gia tren du
+    lieu tong hop hang ngay).
+    """
+    n_fine = int(round(fine_until_m / fine_step_m))
+    edges = [round(i * fine_step_m, 6) for i in range(n_fine + 1)]
+    edges += [float(e) for e in coarse_edges_m if e > fine_until_m]
+    return edges
+
+
+def real_data_config(
+    fine_step_m: float = 50.0,
+    fine_until_m: float = 1500.0,
+    coarse_edges_m=(2000.0, 3000.0, 5000.0),
+    direction_step_deg: float = 30.0,
+    **overrides,
+) -> "CFSCDConfig":
+    """Cau hinh day du cho du lieu Mentor that.
+
+    * Ring: ``real_data_ring_edges`` (50 m toi 1.500 m, sau do 2/3/5 km).
+    * Grid: o vuong bang DUNG buoc ring (``fine_step_m``), pham vi
+      +/-``fine_until_m`` - doi ring thi luoi doi theo. Mau ngoai luoi bi bo
+      khoi Grid Feature, luu dang thua.
+    * Direction: ``360 / direction_step_deg`` sector.
+    * B1: trong so ``weight_s`` (tran p99), do tin cay theo ``call_index``.
+    * C: SSI bo xu huong, cum suy giam cuc bo, bo phieu 2 tren 4 (V5).
+    """
+    n_dirs = int(round(360.0 / direction_step_deg))
+    if abs(n_dirs * direction_step_deg - 360.0) > 1e-6:
+        raise ValueError("direction_step_deg phai chia het 360")
+    params = dict(
+        ring_edges_m=real_data_ring_edges(fine_step_m, fine_until_m, coarse_edges_m),
+        n_direction_sectors=n_dirs,
+        grid_cell_m=fine_step_m,
+        grid_half_extent_m=fine_until_m,
+        grid_outside="drop",
+        grid_sparse=True,
+        weight_col="weight_s",
+        calls_col="call_index",
+        # Nhom C (phuong an V5): SSI bo xu huong + cum suy giam cuc bo, bo
+        # phieu 2 tren 4. Tren mo phong: lech azimuth 32,5% -> 46,4% ngay
+        # su co, che chan 71% -> 87%, bao dong gia ~0,1%. Tren log that
+        # (cay suy giam -8 dB): cum cuc bo phat hien 22-47% so voi 5-10%
+        # cua SSI. Nguong can hieu chuan lai tren log nhieu ngay.
+        ssi_mode="detrended",
+        local_change=True,
+        shape_votes="separate",
+        min_calls_for_detection=30,
+        radius_change_floor_m=50.0,
+        # Nhom D: baseline theo loai ngay, xac nhan 2 ngay lien tiep, CHS
+        # chat luong theo ty le thoi gian + KPI.
+        baseline_day_type="weekday_weekend",
+        persistence_days=2,
+        chs_quality_mode="time_share",
+        # Nhom E: thay doi hinh dang tu tu
+        drift_detection=True,
+        local_pool_days=3,
+        # Nhom F
+        radial_profile=True,
+        sample_shift=True,
+        peer_persistence_bypass_radius=0.5,
+        peer_bypass_new_cells_only=True,
+    )
+    params.update(overrides)
+    return CFSCDConfig(**params)

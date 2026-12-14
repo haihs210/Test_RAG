@@ -155,3 +155,19 @@ theo truc giac, (3) dung tin hieu **dau** cua bien dong (khong chi do lon)
 de phan biet cac nguyen nhan gan giong nhau, va (4) tranh dua cac "hang so
 thiet ke" khong chac chan vao logic phat hien/phan tich - luon uu tien so
 sanh voi baseline hoac nhom peer.
+
+## 5. Cac cai tien da trien khai sau khi chay tren du lieu Mentor that (nhom A-F)
+
+Chi tiet ky thuat: `CLAUDE.md`; danh gia: `scripts/eval_detection_variants.py`.
+
+| Nhom | Noi dung | Module |
+|---|---|---|
+| A - Nen du lieu | Doc log theo khoi; lam sach (Weight = 0, Unidentified, leg NR, SECONDARY co RSRQ <= -19,5 dB); chan diem hut toa do (>= 50 cuoc goi, giu 20 cuoc goi moi cap diem-cell); doi timestamp UTC sang gio Viet Nam | `mentor_log.py`, `loader_cell_config.py` |
+| B - Van tay | Trong so theo thoi gian (`weight_s`, chan p99); do tin cay theo so cuoc goi; 3 lop serving / serving_outdoor / radio; vong 50 m den 1,5 km roi 2/3/5 km; luoi 50 m dang thua; duong suy hao theo TA; huong phuc vu uoc luong va kiem tra azimuth; KPI CQI, PUSCH SINR, gioi han cong suat UL, drop | `features.py`, `real_fingerprints.py`, `azimuth_audit.py` |
+| C - Phat hien | SSI bo xu huong theo vong; cum suy giam cuc bo (z <= -3, >= 2 o lien nhau, >= 4 dB) cho biet vi tri; SSI va cum bo phieu rieng (2/4); mat song canh bao ngay | `detection.py` |
+| D - Van hanh | Baseline ngay thuong / cuoi tuan; ngay dac biet; xac nhan 2 trong 3 ngay; RCA them "cell lan can / tram moi chiem vung" va "nhieu uplink", lich su thay doi cau hinh ENM; CHS tach chat luong hien tai / bien dong; file phan hoi cho ky su | `baseline.py`, `rca.py`, `health_score.py`, `feedback.py` |
+| E - Thay doi tu tu | CUSUM tren SSI; so voi van tay 4 tuan truoc; gop 3 ngay cho o it mau | `drift.py` |
+| F - Bo sung phieu | Ho so theo khoang cach (RSRP vung gan / vung xa, cho tilt/cong suat); dich chuyen mau (mat ty trong mau ma RSRP khong giam - tram khac chiem vung, loai "thong tin"); tram moi phu xa bao ngay; danh gia kich ban tu tu tu khi thay doi du lon | `detection.py`, `rca.py`, `evaluation.py` |
+| Quy mo | Chay theo lo cell vung dia ly lien tuc (`run_batched`, ~5 MB bo nho/cell voi 56 ngay; ~26 nghin cell HCM khoang 1 gio tren mot may); tu hieu chuan nguong theo phan vi, co gioi han an toan | `pipeline.py`, `calibration.py` |
+
+Ket qua mo phong (4 seed, 80 cell x 56 ngay, co hieu ung cuoi tuan, tram moi, anten xoay dan, vat can lon dan), ban dau -> A-F: che chan 31% -> 97%, lech azimuth 22% -> 96%, tilt/cong suat 24% -> 97%, overshoot 100% -> 100%, anten xoay dan 48% -> 81% (97% tu khi xoay >= 15 do), vat can lon dan 0% -> 57% (85% tu khi suy hao >= 6 dB), tram moi chiem vung 6% -> 96%, bao dong gia 0,1% -> 0,0%. Chua kiem chung tren log Mentor nhieu ngay.

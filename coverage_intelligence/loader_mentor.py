@@ -152,50 +152,23 @@ def load_mentor_power_measurements(path: str, max_slots: int = 12) -> pd.DataFra
     ``loader_cell_config.attach_geometry`` de TINH khoang cach/goc phuong
     vi cho MOI dong, dua tren toa do that cua tung tram.
     """
-    raw = pd.read_csv(path, sep="\t", low_memory=False)
-    power = raw[raw["Record Type"] == "POWER"]
+    # A1: doc theo khoi, chi lay cot can thiet (truoc day doc ca file 150
+    # cot vao bo nho mot lan, tran RAM voi log 1 gio ~5 trieu dong). Ham nay
+    # giu nguyen dau ra cu va KHONG lam sach - xem
+    # ``mentor_log.read_mentor_power_log`` + ``mentor_log.clean_measurements``
+    # de co them weight_s, report_type, location_profile... va bo loc A3.
+    from .mentor_log import read_mentor_power_log  # tranh import vong
 
-    parts = []
-    # Lap qua TUNG SLOT (0..max_slots-1): moi slot tuong ung mot bo 4 cot
-    # (Sector Carrier_i, EC_i, EC\IO_i, ACTIVE_i) trong file xuat - "i=0"
-    # la cell phuc vu, "i=1..11" la cac cell ung vien/thu hai.
-    for slot in range(max_slots):
-        cell_col, ec_col, ecio_col, active_col = (
-            f"Sector Carrier_{slot}",
-            f"EC_{slot}",
-            f"EC\\IO_{slot}",
-            f"ACTIVE_{slot}",
-        )
-        if cell_col not in power.columns:
-            # File xuat khong co du cot cho slot nay (vi du thiet bi/ban
-            # ghi chi ho tro it hon max_slots cell) - bo qua slot do.
-            continue
-        sub = power[["Call Index", "Timestamp", "Technology", "X", "Y", cell_col, ec_col, ecio_col, active_col]].copy()
-        sub.columns = ["call_index", "timestamp", "technology", "ue_x_m", "ue_y_m", "cell_id", "rsrp_dbm", "ecio_db", "active_status"]
-        sub["rsrp_dbm"] = pd.to_numeric(sub["rsrp_dbm"], errors="coerce")
-        sub["ecio_db"] = pd.to_numeric(sub["ecio_db"], errors="coerce")
-        # Loai cac dong khong co ten cell hoac khong co gia tri RSRP hop
-        # le - nghia la slot nay TRONG (khong co cell nao duoc bao cao o
-        # vi tri do trong dong tuong ung).
-        sub = sub.dropna(subset=["cell_id", "rsrp_dbm"])
-        sub["slot"] = slot
-        parts.append(sub)
-
-    if not parts:
-        return pd.DataFrame(
-            columns=["cell_id", "site_id", "date", "timestamp", "rsrp_dbm", "ecio_db", "ue_x_m", "ue_y_m", "technology", "active_status", "slot"]
-        )
-
-    # Noi (concat) tat ca cac slot lai thanh MOT bang dai (long format):
-    # moi dong goc trong file xuat co the sinh ra TOI DA 12 dong o day
-    # (mot dong cho moi slot co du lieu).
-    out = pd.concat(parts, ignore_index=True)
-    out["site_id"] = out["cell_id"].map(_derive_site_id)
-    out["timestamp"] = pd.to_datetime(out["timestamp"], unit="ms")
-    out["date"] = out["timestamp"].dt.floor("D")
-    return out[
-        ["cell_id", "site_id", "date", "timestamp", "rsrp_dbm", "ecio_db", "ue_x_m", "ue_y_m", "technology", "active_status", "slot"]
-    ].reset_index(drop=True)
+    m = read_mentor_power_log(path, max_slots=max_slots)
+    cols = ["cell_id", "site_id", "date", "timestamp", "rsrp_dbm", "ecio_db", "ue_x_m", "ue_y_m",
+            "technology", "active_status", "slot"]
+    out = m[cols].copy()
+    for c in ["cell_id", "site_id", "technology", "active_status"]:
+        out[c] = out[c].astype(object)
+    out["slot"] = out["slot"].astype(int)
+    for c in ["rsrp_dbm", "ecio_db", "ue_x_m", "ue_y_m"]:
+        out[c] = out[c].astype(float)
+    return out.reset_index(drop=True)
 
 
 def estimate_site_positions(ue_reports: pd.DataFrame, max_distance_m: float = 60.0) -> pd.DataFrame:

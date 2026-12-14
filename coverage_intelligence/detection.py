@@ -85,7 +85,8 @@ def rule_based_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CFS
     #    giu ca dau (am = co lai, duong = mo rong) de rca.py dung phan
     #    biet nguyen nhan (Tilt/cong suat vs Overshoot), va gia tri tuyet
     #    doi (khong dau) de so sanh voi nguong canh bao.
-    radius_change_signed = (scalar["dist_p90"] - med["dist_p90"]) / med["dist_p90"].replace(0, np.nan)
+    denom = med["dist_p90"].clip(lower=cfg.radius_change_floor_m) if cfg.radius_change_floor_m > 0 else med["dist_p90"]
+    radius_change_signed = (scalar["dist_p90"] - med["dist_p90"]) / denom.replace(0, np.nan)
     radius_change = radius_change_signed.abs()
     # 3) Ty le sut giam so luong mau do - dau hieu dac trung cua su co mat
     #    song/mat nguon (outage): gan nhu khong con UE nao do duoc cell do.
@@ -152,6 +153,11 @@ def compute_ssi(ring_direction: pd.DataFrame, baseline: EffectiveBaseline, cfg: 
     # bang 0 la an toan).
     cm = np.nan_to_num(curr_mean)
     bm = np.nan_to_num(base_mean)
+    if cfg.ssi_mode == "detrended":
+        # C1a: tru muc trung binh (co trong so) cua TUNG ring o ca hai ban do,
+        # de chi con lai hinh dang THEO HUONG trong moi vong.
+        cm = _detrend_by_ring(cm, w, cfg.n_direction_sectors)
+        bm = _detrend_by_ring(bm, w, cfg.n_direction_sectors)
     # Cong thuc he so tuong quan co trong so (weighted Pearson correlation):
     # trung binh co trong so -> do lech so voi trung binh -> hiep phuong
     # sai (covariance) va phuong sai co trong so -> he so tuong quan =
@@ -178,7 +184,113 @@ def compute_ssi(ring_direction: pd.DataFrame, baseline: EffectiveBaseline, cfg: 
     # bat thuong). fillna(1.0): neu SSI khong tinh duoc (NaN), coi nhu
     # "giong het baseline" (khong canh bao) thay vi mac dinh la bat thuong.
     valid = baseline.is_valid.reindex(idx, fill_value=False) & (wsum.ravel() > 0)
-    out["ssi_flag"] = valid & (out["ssi"].fillna(1.0) < cfg.ssi_alert_threshold)
+    threshold = cfg.ssi_detrended_alert_threshold if cfg.ssi_mode == "detrended" else cfg.ssi_alert_threshold
+    out["ssi_flag"] = valid & (out["ssi"].fillna(1.0) < threshold)
+    return out
+
+
+def _detrend_by_ring(x: np.ndarray, w: np.ndarray, n_dirs: int) -> np.ndarray:
+    """Tru trung binh co trong so cua tung ring (moi ring la ``n_dirs`` cot
+    lien tiep). O co trong so 0 giu gia tri 0 (khong anh huong SSI)."""
+    rows, n_bins = x.shape
+    n_rings = n_bins // n_dirs
+    xr = x[:, : n_rings * n_dirs].reshape(rows, n_rings, n_dirs)
+    wr = w[:, : n_rings * n_dirs].reshape(rows, n_rings, n_dirs)
+    ws = wr.sum(axis=2, keepdims=True)
+    ring_mean = np.where(ws > 0, (wr * xr).sum(axis=2, keepdims=True) / np.where(ws > 0, ws, 1.0), 0.0)
+    res = np.where(wr > 0, xr - ring_mean, 0.0)
+    out = x.copy()
+    out[:, : n_rings * n_dirs] = res.reshape(rows, n_rings * n_dirs)
+    return out
+
+
+def _clusters(mask: np.ndarray):
+    """Thanh phan lien thong tren luoi (ring x huong), huong la vong tron."""
+    n_r, n_d = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    comps = []
+    for r0, d0 in zip(*np.nonzero(mask)):
+        if seen[r0, d0]:
+            continue
+        stack, comp = [(r0, d0)], []
+        seen[r0, d0] = True
+        while stack:
+            r, d = stack.pop()
+            comp.append((r, d))
+            for rr, dd in ((r - 1, d), (r + 1, d), (r, (d - 1) % n_d), (r, (d + 1) % n_d)):
+                if 0 <= rr < n_r and mask[rr, dd] and not seen[rr, dd]:
+                    seen[rr, dd] = True
+                    stack.append((rr, dd))
+        comps.append(comp)
+    return comps
+
+
+def local_change_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline", cfg: CFSCDConfig) -> pd.DataFrame:
+    """C1b - Phat hien CUM o suy giam cuc bo tren ban do Ring x Direction.
+
+    Voi moi o: z = (RSRP hien tai - median baseline) / max(MAD baseline,
+    ``local_mad_floor_db``), chi xet o co du mau o ca hien tai va baseline.
+    Cac o co z <= -``local_z_threshold`` duoc gom thanh cum lien ke (ke
+    nhau theo vong hoac theo huong, huong la vong tron 360 do). Canh bao khi
+    co cum >= ``local_min_cluster_bins`` o va muc giam trung binh >=
+    ``local_min_drop_db``. Tra ve vi tri cum manh nhat (tong z am nhat) -
+    de ky su biet SUY GIAM O DAU, khong chi biet "co bien dong".
+    """
+    n_dirs = cfg.n_direction_sectors
+    idx = ring_direction.index
+    mean_cols = [c for c in ring_direction.columns if c.endswith("_mean")]
+    count_cols = [c for c in ring_direction.columns if c.endswith("_count")]
+    n_bins = len(mean_cols)
+    n_rings = n_bins // n_dirs
+    curr = ring_direction[mean_cols].to_numpy(dtype=float)
+    ccount = ring_direction[count_cols].to_numpy(dtype=float)
+    med = baseline.median.reindex(idx)[mean_cols].to_numpy(dtype=float)
+    mad = baseline.mad.reindex(idx)[mean_cols].to_numpy(dtype=float)
+    bcount = baseline.median.reindex(idx)[count_cols].to_numpy(dtype=float)
+    valid_row = baseline.is_valid.reindex(idx, fill_value=False).to_numpy()
+
+    ok = (ccount >= cfg.local_min_count) & (np.nan_to_num(bcount) >= cfg.local_min_count) & ~np.isnan(curr) & ~np.isnan(med)
+    scale = np.maximum(np.nan_to_num(mad, nan=cfg.local_mad_floor_db), cfg.local_mad_floor_db)
+    with np.errstate(invalid="ignore"):
+        z = np.where(ok, (curr - med) / scale, np.nan)
+        diff = np.where(ok, curr - med, np.nan)
+    neg = np.nan_to_num(z, nan=0.0) <= -cfg.local_z_threshold
+
+    edges = list(cfg.ring_edges_m) + [np.inf]
+    sector = 360.0 / n_dirs
+    res = {k: np.full(len(idx), np.nan) for k in
+           ["local_n_bins", "local_drop_db", "local_z_sum", "local_ring_start_m", "local_ring_end_m",
+            "local_dir_start_deg", "local_dir_end_deg"]}
+    flag = np.zeros(len(idx), dtype=bool)
+    for i in np.nonzero(valid_row & neg.any(axis=1))[0]:
+        m = neg[i, : n_rings * n_dirs].reshape(n_rings, n_dirs)
+        zz = z[i, : n_rings * n_dirs].reshape(n_rings, n_dirs)
+        dd = diff[i, : n_rings * n_dirs].reshape(n_rings, n_dirs)
+        best = None
+        for comp in _clusters(m):
+            rs, ds = zip(*comp)
+            zsum = float(np.sum(zz[rs, ds]))
+            if best is None or zsum < best[0]:
+                best = (zsum, comp)
+        zsum, comp = best
+        rs, ds = np.array([c[0] for c in comp]), np.array([c[1] for c in comp])
+        drop = float(np.mean(dd[rs, ds]))
+        res["local_n_bins"][i] = len(comp)
+        res["local_drop_db"][i] = drop
+        res["local_z_sum"][i] = zsum
+        res["local_ring_start_m"][i] = edges[int(rs.min())]
+        res["local_ring_end_m"][i] = edges[int(rs.max()) + 1]
+        # Huong: neu cum vat qua 0 do thi lay theo khoang lien tuc ngan nhat
+        dset = sorted(set(int(x) for x in ds))
+        gaps = [((dset[(k + 1) % len(dset)] - dset[k]) % n_dirs, k) for k in range(len(dset))]
+        gap, k = max(gaps)
+        start = dset[(k + 1) % len(dset)] if len(dset) > 1 else dset[0]
+        span = n_dirs - gap + 1 if len(dset) > 1 else 1
+        res["local_dir_start_deg"][i] = start * sector
+        res["local_dir_end_deg"][i] = ((start + span) * sector) % 360 or 360.0
+        flag[i] = len(comp) >= cfg.local_min_cluster_bins and drop <= -cfg.local_min_drop_db
+    out = pd.DataFrame(res, index=idx)
+    out["local_flag"] = flag
     return out
 
 
@@ -200,6 +312,10 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
     metric = "rsrp_mean"
     out = pd.DataFrame(index=scalar.index, columns=["ewma_flag", "cusum_flag", "stl_flag"], dtype=bool)
     out[:] = False
+    # Diem so lien tuc (tri tuyet doi) de hieu chuan nguong tren du lieu that.
+    out["ts_ewma_z"] = np.nan
+    out["ts_cusum_abs"] = np.nan
+    out["ts_stl_z"] = np.nan
 
     # Xu ly tuan tu tung cell (vi EWMA/CUSUM can "trang thai" tich luy qua
     # tung ngay, khong the vector hoa don gian nhu cac buoc khac).
@@ -222,19 +338,29 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         ewma_flag = np.zeros(len(x), dtype=bool)
         cusum_flag = np.zeros(len(x), dtype=bool)
         stl_flag = np.zeros(len(x), dtype=bool)
+        ewma_z_arr = np.full(len(x), np.nan)
+        cusum_abs_arr = np.full(len(x), np.nan)
+        stl_z_arr = np.full(len(x), np.nan)
 
+        # Baseline theo loai ngay (D3a): muc "binh thuong" doi giua ngay
+        # thuong va cuoi tuan, nen EWMA/STL lam tren DO LECH so voi baseline
+        # cung loai ngay (x - med) thay vi tren x (tranh nham dao dong tuan).
+        dev_mode = cfg.baseline_day_type != "all"
+        e = np.where(valid, x - med, np.nan) if dev_mode else x
         prev_ewma = None
         for i in range(len(x)):
             # Cong thuc EWMA chuan: gia tri moi = alpha * du_lieu_hom_nay +
             # (1-alpha) * gia tri EWMA hom truoc. Ngay dau tien (prev_ewma
             # con None) thi khoi tao bang chinh du lieu hom do.
-            prev_ewma = x[i] if prev_ewma is None else cfg.ewma_alpha * x[i] + (1 - cfg.ewma_alpha) * prev_ewma
-            ewma[i] = prev_ewma
-            if valid[i] and not np.isnan(mad_safe[i]):
+            if not np.isnan(e[i]):
+                prev_ewma = e[i] if prev_ewma is None else cfg.ewma_alpha * e[i] + (1 - cfg.ewma_alpha) * prev_ewma
+            ewma[i] = np.nan if prev_ewma is None else prev_ewma
+            if valid[i] and not np.isnan(mad_safe[i]) and prev_ewma is not None:
                 # --- EWMA: so sanh gia tri EWMA voi baseline, quy doi ve
                 # z-score (so lan MAD) ---
-                z_ewma = (prev_ewma - med[i]) / mad_safe[i]
+                z_ewma = (prev_ewma - (0.0 if dev_mode else med[i])) / mad_safe[i]
                 ewma_flag[i] = abs(z_ewma) > cfg.ewma_z_threshold
+                ewma_z_arr[i] = abs(z_ewma)
 
                 # --- CUSUM: tich luy do lech (dev) qua tung ngay, co tru
                 # di "slack" k de loc nhieu nho ---
@@ -247,6 +373,7 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # Canh bao khi mot trong hai tong luy ke vuot qua nguong
                 # quyet dinh h (ve mot trong hai huong).
                 cusum_flag[i] = (cusum_pos[i] > cfg.cusum_h) or (cusum_neg[i] < -cfg.cusum_h)
+                cusum_abs_arr[i] = max(cusum_pos[i], -cusum_neg[i])
 
                 # --- STL-lite: trung binh truot ngan han (stl_window ngay
                 # gan nhat, KHONG gom ngay hien tai) lam "xu huong", roi
@@ -254,9 +381,10 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # do co lon bat thuong khong ---
                 start = max(0, i - cfg.stl_window)
                 if i - start >= 3:  # can toi thieu 3 ngay de "xu huong" co y nghia thong ke
-                    trend = np.nanmean(x[start:i])
-                    resid_z = (x[i] - trend) / mad_safe[i]
+                    trend = np.nanmean(e[start:i]) if not np.all(np.isnan(e[start:i])) else 0.0
+                    resid_z = (e[i] - trend) / mad_safe[i]
                     stl_flag[i] = abs(resid_z) > cfg.stl_z_threshold
+                    stl_z_arr[i] = abs(resid_z)
             else:
                 # Baseline chua hop le hoac MAD khong dung duoc: "dong
                 # bang" tong luy ke CUSUM (giu nguyen gia tri ngay truoc),
@@ -268,6 +396,9 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         out.loc[keys, "ewma_flag"] = ewma_flag
         out.loc[keys, "cusum_flag"] = cusum_flag
         out.loc[keys, "stl_flag"] = stl_flag
+        out.loc[keys, "ts_ewma_z"] = ewma_z_arr
+        out.loc[keys, "ts_cusum_abs"] = cusum_abs_arr
+        out.loc[keys, "ts_stl_z"] = stl_z_arr
 
     # ts_flag: chi can MOT trong 3 ky thuat con (EWMA/CUSUM/STL-lite) bao
     # dong la coi "nhom time-series" da bo phieu "co bien dong" - ket qua
@@ -278,7 +409,8 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
     return out
 
 
-def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFrame, cfg: CFSCDConfig) -> pd.DataFrame:
+def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFrame, cfg: CFSCDConfig,
+                  local_df: pd.DataFrame = None, extra_dfs=()) -> pd.DataFrame:
     """Hop nhat ket qua cua 3 bo phat hien (rule-based, SSI, time-series)
     bang co che bo phieu da so: moi bo phat hien la MOT phieu (rule_flag,
     ssi_flag, ts_flag), tong so phieu "co" duoc cong lai thanh ``votes``.
@@ -287,8 +419,179 @@ def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFra
     la mot bat thuong can canh bao/phan tich nguyen nhan tiep (buoc 5).
     """
     out = rule_df.join(ssi_df).join(ts_df)
-    out["votes"] = (
-        out["rule_flag"].astype(int) + out["ssi_flag"].astype(int) + out["ts_flag"].astype(int)
-    )
+    # C2: phieu "hinh dang" = SSI HOAC cum suy giam cuc bo.
+    shape = out["ssi_flag"].astype(bool)
+    if local_df is not None:
+        out = out.join(local_df)
+        shape = shape | out["local_flag"].fillna(False).astype(bool)
+    out["shape_flag"] = shape
+    if local_df is not None and cfg.shape_votes == "separate":
+        shape_votes = out["ssi_flag"].astype(int) + out["local_flag"].fillna(False).astype(int)
+    else:
+        shape_votes = shape.astype(int)
+    out["votes"] = out["rule_flag"].astype(int) + shape_votes + out["ts_flag"].astype(int)
+    # Nhom F: phieu ho so theo khoang cach (radial_flag), dich chuyen mau (shift_flag)
+    for df in extra_dfs:
+        out = out.join(df)
+        for c in ("radial_flag", "shift_flag"):
+            if c in df:
+                out["votes"] = out["votes"] + out[c].fillna(False).astype(int)
     out["is_anomaly"] = out["votes"] >= cfg.ensemble_votes_required
+    out["outage_bypass"] = False
+    if cfg.outage_bypass_sample_drop is not None and "sample_drop_pct" in out:
+        # C2: mat mau dot ngot (outage) canh bao ngay, khong cho bo phieu.
+        bypass = out["sample_drop_pct"].fillna(0) >= cfg.outage_bypass_sample_drop
+        out["outage_bypass"] = bypass
+        out["is_anomaly"] = out["is_anomaly"] | bypass
+    return out
+
+
+def _bin_arrays(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline"):
+    idx = ring_direction.index
+    mean_cols = [c for c in ring_direction.columns if c.endswith("_mean")]
+    count_cols = [c for c in ring_direction.columns if c.endswith("_count")]
+    curr = ring_direction[mean_cols].to_numpy(dtype=float)
+    ccount = np.nan_to_num(ring_direction[count_cols].to_numpy(dtype=float))
+    bmed = baseline.median.reindex(idx)
+    med = bmed[mean_cols].to_numpy(dtype=float)
+    mad = baseline.mad.reindex(idx)[mean_cols].to_numpy(dtype=float)
+    bcount = np.nan_to_num(bmed[count_cols].to_numpy(dtype=float))
+    valid = baseline.is_valid.reindex(idx, fill_value=False).to_numpy()
+    return curr, ccount, med, mad, bcount, valid
+
+
+def radial_profile_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline", cfg: CFSCDConfig) -> pd.DataFrame:
+    """F1 - phieu "ho so theo khoang cach".
+
+    Chia cac ring thanh vung GAN va vung XA tai trung vi luu luong cua
+    baseline (moi vung ~ mot nua so mau). Voi moi vung: chenh lech RSRP trung
+    binh (hien tai - baseline) cua cac o du mau, trong so = so mau baseline.
+    Bao khi vung gan hoac vung xa giam >= ``radial_min_drop_db`` so voi
+    baseline, HOAC chenh lech xa - gan doi >= nguong (ho so doc/thoai hon), va
+    |z| >= nguong
+    (z = chenh lech / sai so chuan tu MAD tung o).
+
+    Cot: ``radial_outer_db``, ``radial_inner_db``, ``radial_slope_db`` (xa -
+    gan), ``radial_outer_share_change`` (ty trong mau vung xa hien tai / baseline
+    - 1), ``radial_flag``."""
+    n_dirs = cfg.n_direction_sectors
+    curr, ccount, med, mad, bcount, valid = _bin_arrays(ring_direction, baseline)
+    n, nb = curr.shape
+    n_rings = nb // n_dirs
+    sl = slice(0, n_rings * n_dirs)
+    ok = (ccount >= cfg.local_min_count) & (bcount >= cfg.local_min_count) & ~np.isnan(curr) & ~np.isnan(med)
+    w = np.where(ok, bcount, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    diff = np.where(ok, curr - med, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    s = np.maximum(np.nan_to_num(mad, nan=cfg.local_mad_floor_db), cfg.local_mad_floor_db)
+    s = np.where(ok, s, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    # Vung xa: ring co diem giua luy ke luu luong baseline >= 50%
+    mass = bcount[:, sl].reshape(n, n_rings, n_dirs).sum(axis=2)
+    tot = mass.sum(axis=1, keepdims=True)
+    cum_mid = (np.cumsum(mass, axis=1) - mass / 2) / np.where(tot > 0, tot, 1.0)
+    outer = cum_mid >= 0.5
+
+    def zone(mask):
+        wz = (w * mask[:, :, None]).reshape(n, -1)
+        dz = diff.reshape(n, -1)
+        sz = s.reshape(n, -1)
+        sw = wz.sum(axis=1)
+        safe = np.where(sw > 0, sw, 1.0)
+        m = np.where(sw > 0, (wz * dz).sum(axis=1) / safe, np.nan)
+        se = np.where(sw > 0, np.sqrt((wz ** 2 * sz ** 2).sum(axis=1)) / safe, np.nan)
+        return m, se
+
+    mo, se_o = zone(outer)
+    mi, se_i = zone(~outer)
+    slope = mo - mi
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z_o = mo / se_o
+        z_s = slope / np.sqrt(se_o ** 2 + se_i ** 2)
+    cm = ccount[:, sl].reshape(n, n_rings, n_dirs).sum(axis=2)
+    ct = cm.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        share_now = (cm * outer).sum(axis=1) / np.where(ct > 0, ct, np.nan)
+        share_base = (mass * outer).sum(axis=1) / np.where(tot[:, 0] > 0, tot[:, 0], np.nan)
+        share_change = share_now / share_base - 1.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z_i = mi / se_i
+    thr, zt = cfg.radial_min_drop_db, cfg.radial_z_threshold
+    # Mau con lai o vung xa thuong van "song tot" (UE mat song da chuyen di),
+    # nen tilt/cong suat the hien chu yeu o vung GAN giam hoac ho so doi doc.
+    flag = valid & (
+        ((np.nan_to_num(mo) <= -thr) & (np.nan_to_num(z_o) <= -zt))
+        | ((np.nan_to_num(mi) <= -thr) & (np.nan_to_num(z_i) <= -zt))
+        | ((np.abs(np.nan_to_num(slope)) >= thr) & (np.abs(np.nan_to_num(z_s)) >= zt))
+    )
+    return pd.DataFrame({"radial_outer_db": mo, "radial_inner_db": mi, "radial_slope_db": slope,
+                         "radial_outer_share_change": share_change, "radial_flag": flag},
+                        index=ring_direction.index)
+
+
+def sample_shift_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline", cfg: CFSCDConfig) -> pd.DataFrame:
+    """F2 - phieu "dich chuyen mau".
+
+    Voi moi o: ty trong mau hien tai so voi ty trong mau baseline (chuan
+    hoa theo tong mau cua cell trong ngay - khong nhay voi luu luong chung).
+    O "mat mau" khi con <= (1 - ``shift_min_loss``) ky vong va z Poisson <=
+    -nguong. Gom o lien ke thanh cum; bao khi cum chiem >= ``shift_min_mass``
+    so mau baseline va RSRP gop cua cac mau CON LAI trong cum khong giam qua
+    ``shift_max_rsrp_drop_db`` (song cua cell khong doi -> luu luong bi cell
+    / tram khac lay, khong phai che chan hay tilt).
+
+    Cot: ``shift_mass_lost`` (ty trong mau baseline cua cum), ``shift_loss``
+    (ty le mau mat trong cum), ``shift_rsrp_delta_db``, vi tri cum, ``shift_flag``."""
+    n_dirs = cfg.n_direction_sectors
+    idx = ring_direction.index
+    curr, ccount, med, mad, bcount, valid = _bin_arrays(ring_direction, baseline)
+    n, nb = curr.shape
+    n_rings = nb // n_dirs
+    ct = ccount.sum(axis=1, keepdims=True)
+    bt = bcount.sum(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected = bcount / np.where(bt > 0, bt, np.nan) * ct
+        z = (ccount - expected) / np.sqrt(np.maximum(expected, 1.0))
+        lost = (bcount >= 2 * cfg.local_min_count) & (ccount <= (1 - cfg.shift_min_loss) * expected) \
+            & (np.nan_to_num(z) <= -cfg.shift_z_threshold)
+    edges = list(cfg.ring_edges_m) + [np.inf]
+    sector = 360.0 / n_dirs
+    keys = ["shift_mass_lost", "shift_loss", "shift_rsrp_delta_db", "shift_ring_start_m", "shift_ring_end_m",
+            "shift_dir_start_deg", "shift_dir_end_deg"]
+    res = {k: np.full(n, np.nan) for k in keys}
+    flag = np.zeros(n, dtype=bool)
+    sl = slice(0, n_rings * n_dirs)
+    for i in np.nonzero(valid & lost.any(axis=1) & (bt[:, 0] > 0))[0]:
+        m = lost[i, sl].reshape(n_rings, n_dirs)
+        bc = bcount[i, sl].reshape(n_rings, n_dirs)
+        cc = ccount[i, sl].reshape(n_rings, n_dirs)
+        ex = expected[i, sl].reshape(n_rings, n_dirs)
+        cu = curr[i, sl].reshape(n_rings, n_dirs)
+        md = med[i, sl].reshape(n_rings, n_dirs)
+        best = None
+        for comp in _clusters(m):
+            rs = np.array([c[0] for c in comp])
+            ds = np.array([c[1] for c in comp])
+            mass_c = float(bc[rs, ds].sum() / bt[i, 0])
+            if best is None or mass_c > best[0]:
+                best = (mass_c, rs, ds)
+        mass_c, rs, ds = best
+        loss = 1.0 - float(cc[rs, ds].sum() / max(ex[rs, ds].sum(), 1e-9))
+        has = (cc[rs, ds] > 0) & ~np.isnan(cu[rs, ds]) & ~np.isnan(md[rs, ds])
+        n_left = float(cc[rs, ds][has].sum())
+        delta = float(np.sum(cc[rs, ds][has] * (cu[rs, ds][has] - md[rs, ds][has])) / n_left) if n_left > 0 else np.nan
+        res["shift_mass_lost"][i] = mass_c
+        res["shift_loss"][i] = loss
+        res["shift_rsrp_delta_db"][i] = delta
+        res["shift_ring_start_m"][i] = edges[int(rs.min())]
+        res["shift_ring_end_m"][i] = edges[int(rs.max()) + 1]
+        dset = sorted(set(int(x) for x in ds))
+        gaps = [((dset[(k + 1) % len(dset)] - dset[k]) % n_dirs, k) for k in range(len(dset))]
+        gap, k = max(gaps)
+        start = dset[(k + 1) % len(dset)] if len(dset) > 1 else dset[0]
+        span = n_dirs - gap + 1 if len(dset) > 1 else 1
+        res["shift_dir_start_deg"][i] = start * sector
+        res["shift_dir_end_deg"][i] = ((start + span) * sector) % 360 or 360.0
+        flag[i] = (mass_c >= cfg.shift_min_mass and n_left >= cfg.local_min_count
+                   and delta > -cfg.shift_max_rsrp_drop_db)
+    out = pd.DataFrame(res, index=idx)
+    out["shift_flag"] = flag
     return out

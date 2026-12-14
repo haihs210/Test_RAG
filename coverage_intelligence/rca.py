@@ -25,7 +25,7 @@ hien o buoc 4.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -42,7 +42,21 @@ RECOMMENDATIONS = {
     "TILT_POWER_DRIFT": "Kiem tra cau hinh tilt/cong suat phat so voi thiet ke; doi chieu lich thay doi tham so gan nhat.",
     "AZIMUTH_DRIFT": "Kiem tra co hoc anten (huong lap dat thuc te so voi cau hinh); danh gia anh huong thoi tiet/va cham.",
     "OVERSHOOT": "Doi chieu voi nhom cell cung dai/tan/cong nghe; can nhac dieu chinh tilt/cong suat de giam nhieu chong lan.",
+    "NEIGHBOR_CHANGE": "Vung phuc vu bi cell lan can/tram moi chiem (song cua cell khong yeu di): kiem tra tram moi, tham so "
+                       "handover/CIO/neighbor gan day; neu la thay doi co chu dich thi xac nhan lam chuan moi.",
+    "UL_INTERFERENCE": "Kiem tra nhieu uplink (RSSI/PUSCH interference, nguon nhieu ngoai), tham so p0/alpha; "
+                       "doi chieu PM counter UL tren ENM.",
 }
+
+# D2: tu khoa ten tham so trong lich su thay doi cau hinh (ENM CM) -> cac
+# nguyen nhan duoc cong diem khi co thay doi trong 3 ngay truoc canh bao.
+CM_BOOST = [
+    (("tilt", "power", "crsgain", "txpower", "pmax", "referencesignalpower"), ("TILT_POWER_DRIFT", "OVERSHOOT"), 0.25),
+    (("azimuth", "bearing", "sector"), ("AZIMUTH_DRIFT",), 0.3),
+    (("cio", "cellindividualoffset", "qoffset", "hysteresis", "a3offset", "a5", "relation", "neighbor",
+      "externaleutrancell", "handover"), ("NEIGHBOR_CHANGE",), 0.3),
+    (("pzero", "p0nominal", "alpha", "ulpower"), ("UL_INTERFERENCE",), 0.2),
+]
 
 # Khi mot Alarm loai nay xuat hien gan thoi diem bat thuong, cong them
 # "amount" diem cho nguyen nhan tuong ung (0.35 tren thang 0-1) - vi day
@@ -183,28 +197,108 @@ def _score_patterns(
     # LAI DUOC CAI THIEN (vi bup song chinh cua anten da xoay sang huong
     # khac). Day la ly do frac_improved (ty le sector duoc cai thien) la
     # yeu to co trong so lon nhat (0.4) trong cong thuc nay. ---
-    scores["AZIMUTH_DRIFT"] = float(
-        np.clip(
-            0.4 * min(frac_improved / 0.2, 1.2)
-            + 0.3 * min(abs(peak_shift_deg) / 45.0, 1.2)
-            + 0.2 * min(max(dir_imbalance_delta, 0) / 10.0, 1.2)
-            + 0.1 * min(shape_changed / 0.4, 1.2),
-            0,
-            1,
-        )
+    # Lech azimuth = tin hieu PHAN BO LAI: co huong tot len THI PHAI co huong
+    # xau di (``redistribution``), va ban kinh gan nhu giu nguyen. Ban kinh
+    # gian manh la dau hieu cua Overshoot chu khong phai lech huong, nen
+    # diem Azimuth bi giam theo muc gian ban kinh.
+    growth = max(radius_change_signed, 0.0)  # chi tinh phan BAN KINH MO RONG (duong)
+    redistribution = min(frac_improved, frac_degraded)
+    radius_penalty = 1.0 - 0.6 * min(growth / (2 * radius_change_ref), 1.0)
+    scores["AZIMUTH_DRIFT"] = radius_penalty * (
+        0.3 * min(frac_improved / 0.2, 1.2)
+        + 0.2 * min(redistribution / 0.1, 1.2)
+        + 0.25 * min(abs(peak_shift_deg) / 45.0, 1.2)
+        + 0.15 * min(max(dir_imbalance_delta, 0) / 10.0, 1.2)
+        + 0.1 * min(shape_changed / 0.4, 1.2)
     )
 
-    # --- OVERSHOOT (vung phu vuot thiet ke): doi nguoc voi Tilt/Power
-    # drift - ban kinh hieu dung MO RONG vuot nguong so voi baseline (rieng
-    # cua cell hoac cua nhom peer). Neu baseline dang dung la cua NHOM PEER
-    # (tuc day co the la mot tram MOI, chua co lich su rieng - dung dung
-    # kich ban Overshoot ma thuat toan nham toi), cong them diem thuong
-    # (peer_bonus) vi do chinh la tinh huong dien hinh nhat cua nguyen
-    # nhan nay. ---
-    growth = max(radius_change_signed, 0.0)  # chi tinh phan BAN KINH MO RONG (duong)
+    # --- OVERSHOOT (vung phu vuot thiet ke): ban kinh hieu dung MO RONG so
+    # voi baseline (rieng hoac nhom peer) VA RSRP tot len RONG KHAP (it huong
+    # xau di). Baseline nhom peer (tram moi, chua co lich su rieng) duoc cong
+    # them diem thuong (peer_bonus) - tinh huong dien hinh cua nguyen nhan nay. ---
     peer_bonus = 0.15 if baseline_source == "peer" else 0.0
-    scores["OVERSHOOT"] = float(np.clip(0.75 * min(growth / radius_change_ref, 1.5) + peer_bonus, 0, 1))
+    rsrp_gain = max(-(row.get("rsrp_drop_db", 0.0) or 0.0), 0.0)
+    broad_gain = frac_improved * (1.0 - min(frac_degraded / 0.3, 1.0))
+    scores["OVERSHOOT"] = (
+        0.6 * min(growth / radius_change_ref, 1.5)
+        + 0.2 * min(broad_gain / 0.3, 1.2)
+        + 0.1 * min(rsrp_gain / 3.0, 1.2)
+        + peer_bonus
+    )
 
+    # --- NEIGHBOR_CHANGE (D2): vung phuc vu CO LAI vi cell lan can / tram moi
+    # "lay" mot phan vung (UE o vung xa chuyen sang cell khac), nhung song cua
+    # chinh cell KHONG yeu di: RSRP trung binh va RSRP theo tung huong gan nhu
+    # giu nguyen (khac Tilt/Power: co lai KEM RSRP giam). Lop radio (cell van
+    # duoc do nhu ung vien) giu so mau trong khi lop serving sut -> bang
+    # chung manh; lop radio cung sut -> nguoc lai. ---
+    ctx = row.get("_ctx") or {}
+    shrink_n = min(shrink / radius_change_ref, 1.5)
+    radio_term = 0.0
+    rr = ctx.get("radio_sample_ratio")
+    if rr is not None and not pd.isna(rr) and sample_drop >= 0.15:
+        radio_term = 0.3 if rr >= 0.8 else (-0.3 if rr < 0.6 else 0.0)
+    bin_abs = ctx.get("bin_abs_delta_db")
+    if bin_abs is not None and not pd.isna(bin_abs):
+        # Co dac trung muc o: UE "rut vao trong" (khoang cach trung binh giam)
+        # va/hoac mat mau, trong khi RSRP tung o gan nhu khong doi.
+        inward = max(-ctx.get("mean_dist_shift", 0.0), 0.0)
+        stable_bins = 1.0 - min(max(bin_abs - 1.5, 0.0) / 3.0, 1.0)
+        moved = max(min(inward / 0.08, 1.5), min(ctx.get("mass_shift", 0.0) / 0.15, 1.2) * min(sample_drop / 0.15, 1.0))
+        scores["NEIGHBOR_CHANGE"] = (0.5 * moved * stable_bins + 0.3 * stable_bins * min(moved, 1.0)
+                                     + 0.2 * min(shrink_n, 1.0) * stable_bins
+                                     + radio_term + (0.3 if ctx.get("new_neighbor") else 0.0))
+        # RSRP tung o khong doi -> khong phai song cua chinh cell thay doi
+        # (anten/cong suat/huong/che chan): giam cac nguyen nhan do.
+        damp = 1.0 - 0.5 * stable_bins * min(moved, 1.0)
+        for c in ("AZIMUTH_DRIFT", "TILT_POWER_DRIFT", "SHADOWING"):
+            scores[c] *= damp
+    else:
+        stable_rsrp = 1.0 if rsrp_drop <= 1.5 else max(0.0, 1.0 - (rsrp_drop - 1.5) / 4.0)
+        no_bin_loss = 1.0 - min(frac_degraded / 0.2, 1.0)
+        scores["NEIGHBOR_CHANGE"] = (0.4 * shrink_n + min(shrink_n, 1.0) * (0.25 * stable_rsrp + 0.15 * no_bin_loss)
+                                     + radio_term + (0.3 if ctx.get("new_neighbor") else 0.0))
+    if radio_term > 0:
+        # lop radio con nguyen -> khong phai anten/cong suat cua chinh cell
+        scores["TILT_POWER_DRIFT"] *= 0.7
+
+    # --- Nhom F: ho so theo khoang cach (F1) va dich chuyen mau (F2) ---
+    def _num(k):
+        v = row.get(k)
+        return 0.0 if v is None or pd.isna(v) else float(v)
+
+    radial = max(-_num("radial_inner_db"), -_num("radial_outer_db"), abs(_num("radial_slope_db")), 0.0)
+    if radial > 0:
+        # Song cua chinh cell doi DEU theo khoang cach (moi huong): tilt/cong
+        # suat; khong phai tram khac lay vung (RSRP tung o khi do khong doi).
+        broad = 1.0 - min(max(frac_degraded - frac_improved, 0.0), 0.6) / 0.6 * 0.5 if frac_degraded < 0.6 else 1.0
+        # mat mau manh -> mat song (RSRP mau con lai giam moi noi), khong cong
+        scores["TILT_POWER_DRIFT"] += 0.4 * min(radial / 5.0, 1.2) * broad * (1.0 - min(sample_drop / 0.4, 1.0))
+        scores["NEIGHBOR_CHANGE"] = scores.get("NEIGHBOR_CHANGE", 0.0) * (1.0 - 0.6 * min(radial / 4.0, 1.0))
+    if bool(row.get("shift_flag", False)):
+        stable = 1.0 if _num("shift_rsrp_delta_db") > -1.5 else 0.5
+        scores["NEIGHBOR_CHANGE"] = scores.get("NEIGHBOR_CHANGE", 0.0) + 0.4 * min(
+            _num("shift_mass_lost") / 0.15, 1.2) * stable * (1.0 - min(radial / 4.0, 1.0))
+
+    # --- UL_INTERFERENCE (D2, can KPI): ty le gioi han cong suat UL tang
+    # hoac PUSCH SINR giam ro so voi baseline trong khi RSRP (duong xuong)
+    # khong giam dang ke. ---
+    ul_d = ctx.get("ul_restrict_delta")
+    sinr_d = ctx.get("pusch_sinr_delta")
+    ul_d = 0.0 if ul_d is None or pd.isna(ul_d) else ul_d
+    sinr_d = 0.0 if sinr_d is None or pd.isna(sinr_d) else sinr_d
+    if ul_d > 0 or sinr_d < 0:
+        scores["UL_INTERFERENCE"] = (0.5 * min(max(ul_d, 0) / 0.15, 1.2) + 0.3 * min(max(-sinr_d, 0) / 4.0, 1.2)
+                                     + (0.2 if rsrp_drop < 2.0 else 0.0)) * (1.0 if (ul_d >= 0.05 or sinr_d <= -2) else 0.3)
+    else:
+        scores["UL_INTERFERENCE"] = 0.0
+
+    # Diem tho (chua chan tran) dung de XEP HANG - tranh hoa khi nhieu
+    # nguyen nhan cung cham tran 1,0 (truoc day nguyen nhan dung truoc trong
+    # danh sach luon thang khi hoa). Diem hien thi van chan trong [0, 1].
+    raw = {k: float(v) for k, v in scores.items()}
+    scores = {k: float(np.clip(v, 0, 1)) for k, v in raw.items()}
+    scores["_raw"] = raw
     return scores
 
 
@@ -226,6 +320,11 @@ def diagnose_alerts(
     neighbors: NeighborIndex,
     anomaly_lookup: Dict[tuple, bool],
     cfg: CFSCDConfig,
+    scalar_baseline: Optional[pd.DataFrame] = None,
+    cm_changes: Optional[pd.DataFrame] = None,
+    ring_direction: Optional[pd.DataFrame] = None,
+    rd_baseline: Optional[EffectiveBaseline] = None,
+    first_seen: Optional[pd.Series] = None,
 ) -> pd.DataFrame:
     """Ham chinh cua buoc 5: nhan danh sach cac (cell, ngay) da bi danh
     dau bat thuong o buoc 4 (``alert_keys``), tra ve MOT bang ket qua chan
@@ -240,6 +339,65 @@ def diagnose_alerts(
     sector_width = 360.0 / n_dirs
     mean_cols = [f"dir_{i}_mean" for i in range(n_dirs)]
     dens_cols = [f"dir_{i}_density" for i in range(n_dirs)]
+
+    # D2: cell xuat hien LAN DAU sau ngay dau ky du lieu = tram/cell moi.
+    if first_seen is None:
+        first_seen = scalar.reset_index().groupby("cell_id")["date"].min() if len(scalar) else pd.Series(
+            dtype="datetime64[ns]")
+    d0 = first_seen.min() if len(first_seen) else None
+    cm = None
+    if cm_changes is not None and len(cm_changes):
+        cm = cm_changes.assign(cell_id=cm_changes["cell_id"].astype(str),
+                               changed_at=pd.to_datetime(cm_changes["changed_at"]),
+                               _p=cm_changes["parameter"].astype(str).str.lower())
+
+    def _ratio(key, col):
+        if scalar_baseline is None or col not in scalar.columns or key not in scalar.index:
+            return None
+        b = scalar_baseline[col].get(key, np.nan) if col in scalar_baseline else np.nan
+        v = scalar.at[key, col]
+        return None if pd.isna(b) or b <= 0 or pd.isna(v) else float(v / b)
+
+    def _delta(key, col):
+        if scalar_baseline is None or col not in scalar.columns or key not in scalar.index or col not in scalar_baseline:
+            return None
+        b = scalar_baseline[col].get(key, np.nan)
+        v = scalar.at[key, col]
+        return None if pd.isna(b) or pd.isna(v) else float(v - b)
+
+    # D2: dac trung muc O (vong x huong) - phan biet "UE chuyen sang cell
+    # khac" (mat do o xa giam, RSRP tung o KHONG doi) voi thay doi song cua
+    # chinh cell (RSRP tung o thay doi).
+    n_rd = len(cfg.ring_edges_m) * n_dirs
+    rd_mean_cols = [f"rd_{i}_mean" for i in range(n_rd)]
+    rd_dens_cols = [f"rd_{i}_density" for i in range(n_rd)]
+    edges = list(cfg.ring_edges_m)
+    centers = np.array([(edges[r] + edges[r + 1]) / 2 if r + 1 < len(edges) else edges[r] * 1.25
+                        for r in range(len(edges))])
+    bin_dist = np.repeat(centers, n_dirs)
+    have_rd = (ring_direction is not None and rd_baseline is not None
+               and set(rd_mean_cols) <= set(ring_direction.columns))
+
+    def _bin_features(key):
+        if not have_rd or key not in ring_direction.index or key not in rd_baseline.median.index:
+            return {}
+        cm_ = ring_direction.loc[key, rd_mean_cols].to_numpy(float)
+        cd_ = ring_direction.loc[key, rd_dens_cols].to_numpy(float)
+        bm_ = rd_baseline.median.loc[key, rd_mean_cols].to_numpy(float)
+        bd_ = rd_baseline.median.loc[key, rd_dens_cols].to_numpy(float)
+        cd_ = np.nan_to_num(cd_)
+        bd_ = np.nan_to_num(bd_)
+        if cd_.sum() <= 0 or bd_.sum() <= 0:
+            return {}
+        cd_, bd_ = cd_ / cd_.sum(), bd_ / bd_.sum()
+        both = (cd_ > 0.002) & (bd_ > 0.002) & ~np.isnan(cm_) & ~np.isnan(bm_)
+        delta = cm_[both] - bm_[both]
+        wts = np.minimum(cd_[both], bd_[both])
+        med_abs = float(np.average(np.abs(delta), weights=wts)) if both.any() else np.nan
+        base_d = float((bd_ * bin_dist).sum())
+        cur_d = float((cd_ * bin_dist).sum())
+        return dict(bin_abs_delta_db=med_abs, mean_dist_shift=(cur_d - base_d) / base_d if base_d > 0 else 0.0,
+                    mass_shift=0.5 * float(np.abs(cd_ - bd_).sum()))
 
     rows = []
     for cell_id, date in alert_keys:
@@ -296,14 +454,29 @@ def diagnose_alerts(
         # Overshoot (xem _score_patterns).
         baseline_source = det_row.get("baseline_source", "own")
 
+        # Ngu canh D2: lop radio, KPI uplink, cell lan can moi xuat hien.
+        new_neigh = []
+        if d0 is not None:
+            for n in neighbors.cell_to_neighbors.get(cell_id, []):
+                fs = first_seen.get(n)
+                if fs is not None and fs > d0 and date - pd.Timedelta(days=10) <= fs <= date:
+                    new_neigh.append(n)
+        ctx = dict(
+            radio_sample_ratio=_ratio(key, "radio_sample_count"),
+            ul_restrict_delta=_delta(key, "ul_pwr_restrict_rate_mean"),
+            pusch_sinr_delta=_delta(key, "pusch_sinr_db_mean"),
+            new_neighbor=bool(new_neigh),
+            **_bin_features(key),
+        )
         scores = _score_patterns(
-            {**det_row.to_dict(), **scal_row.to_dict()},
+            {**det_row.to_dict(), **scal_row.to_dict(), "_ctx": ctx},
             peak_shift_deg,
             dir_imbalance_delta,
             frac_degraded,
             frac_improved,
             baseline_source,
         )
+        raw = scores.pop("_raw")
 
         # --- Doi chieu Alarm: tim cac Alarm cua CHINH cell nay, co thoi
         # gian hoat dong (raised_at..cleared_at) GIAO VOI khoang +/-2 ngay
@@ -320,7 +493,23 @@ def diagnose_alerts(
             if boost:
                 cause, amount = boost
                 scores[cause] = float(np.clip(scores.get(cause, 0.0) + amount, 0, 1))
+                raw[cause] = raw.get(cause, 0.0) + amount
                 matched_alarms.append(arow["alarm_type"])
+
+        # --- D2: lich su thay doi cau hinh (ENM CM) cua cell trong 3 ngay
+        # truoc canh bao: cong diem cho nguyen nhan phu hop voi tham so. ---
+        cm_txt = []
+        if cm is not None:
+            win = cm[(cm["cell_id"] == cell_id) & (cm["changed_at"] <= date + pd.Timedelta(days=1))
+                     & (cm["changed_at"] >= date - pd.Timedelta(days=3))]
+            for _, crow in win.iterrows():
+                cm_txt.append(f"{crow['changed_at']:%Y-%m-%d} {crow['parameter']}"
+                              + (f" {crow.get('old_value', '')}->{crow.get('new_value', '')}" if "new_value" in crow else ""))
+                for keys, causes, amount in CM_BOOST:
+                    if any(k in crow["_p"] for k in keys):
+                        for c in causes:
+                            scores[c] = float(np.clip(scores.get(c, 0.0) + amount, 0, 1))
+                            raw[c] = raw.get(c, 0.0) + amount
 
         # --- Tuong quan voi cell lan can: neu ty le cell lan can CUNG bat
         # thuong trong CUNG ngay vuot qua nguong, ket luan day la bien dong
@@ -339,12 +528,13 @@ def diagnose_alerts(
         spatial_scope = "wide-area" if neighbor_ratio >= cfg.neighbor_corr_threshold else "localized"
         if spatial_scope == "wide-area":
             scores = {k: v * 0.7 for k, v in scores.items()}  # de-prioritize per-cell causes
+            raw = {k: v * 0.7 for k, v in raw.items()}
 
         # Xep hang cac nguyen nhan theo diem giam dan, lay 2 nguyen nhan
         # co diem cao nhat (hang dau va hang nhi) de dua vao ket qua -
         # cung cap ca phuong an du phong neu nguyen nhan hang dau sau nay
         # bi ky su xac minh la sai.
-        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        ranked = sorted(scores.items(), key=lambda kv: (kv[1], raw.get(kv[0], 0.0)), reverse=True)
         top_cause, top_conf = ranked[0]
         second_cause, second_conf = ranked[1] if len(ranked) > 1 else (None, 0.0)
 
@@ -361,6 +551,9 @@ def diagnose_alerts(
                 neighbor_anomaly_ratio=round(neighbor_ratio, 3),
                 matched_alarms=",".join(matched_alarms) if matched_alarms else "",
                 baseline_source=baseline_source,
+                cm_changes="; ".join(cm_txt),
+                new_neighbor_cells=",".join(new_neigh),
+                radio_sample_ratio=ctx["radio_sample_ratio"],
             )
         )
 
