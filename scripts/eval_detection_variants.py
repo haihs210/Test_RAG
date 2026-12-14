@@ -6,6 +6,8 @@ do:
   * det_days_<KIND>  - ty le ngay su co (tu ngay bat dau) co canh bao
   * det_cells_<KIND> - ty le cell su co co >= 3 canh bao
   * rca_<KIND>       - ty le canh bao trong thoi gian su co co top_cause dung
+  * det_days_sig_<KIND>, first_day_sig_<KIND> - kich ban tu tu: tinh tu khi
+                       thay doi du lon (vat can >= 6 dB, anten xoay >= 15 do)
   * fpr              - canh bao tren cell binh thuong sau 15 ngay khoi dong / so cell-ngay
   * shadow_loc       - ty le canh bao SHADOWING co cum cuc bo ma huong che
                        chan nam trong khoang huong cua cum
@@ -56,6 +58,17 @@ VARIANTS = {
     "V13_V10_nhom_E": {"ssi_mode": "detrended", "local_change": True, "shape_votes": "separate",
                        "persistence_days": 2, "baseline_day_type": "weekday_weekend", "drift_detection": True,
                        "local_pool_days": 3},
+    # Nhom F (tren nen V13)
+    "V14_V13_ho_so_khoang_cach": {**dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
+                                         persistence_days=2, baseline_day_type="weekday_weekend",
+                                         drift_detection=True, local_pool_days=3), "radial_profile": True},
+    "V15_V13_dich_chuyen_mau": {**dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
+                                       persistence_days=2, baseline_day_type="weekday_weekend",
+                                       drift_detection=True, local_pool_days=3), "sample_shift": True},
+    "V16_V13_nhom_F": {**dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
+                              persistence_days=2, baseline_day_type="weekday_weekend",
+                              drift_detection=True, local_pool_days=3),
+                       "radial_profile": True, "sample_shift": True, "peer_persistence_bypass_radius": 0.5},
 }
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

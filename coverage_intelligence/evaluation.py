@@ -16,6 +16,21 @@ def _in_arc(bearing, start, end):
     return ((bearing - start) % 360) <= width
 
 
+# F4: kich ban tu tu - chi tinh "ngay su co" tu khi thay doi DU LON de phat
+# hien (vat can >= 6 dB, anten xoay >= 15 do); truoc do thay doi nam trong
+# dao dong binh thuong. det_days_* van tinh tu ngay bat dau (so sanh voi cu).
+SIGNIFICANT = {"SHADOW_GROWTH": ("rate_db_per_day", 6.0), "AZIMUTH_CREEP": ("rate_deg_per_day", 15.0)}
+
+
+def significant_day(s) -> int:
+    """Ngay (tinh tu dau ky) thay doi cua kich ban dat muc co y nghia."""
+    if s.kind in SIGNIFICANT:
+        key, level = SIGNIFICANT[s.kind]
+        rate = abs(float(s.params.get(key, 0.0))) or 1e-9
+        return int(s.start_day + np.ceil(level / rate))
+    return int(s.start_day)
+
+
 def score(result, cells, scenarios, n_days, warmup=15):
     det = result.detection.reset_index()
     min_date = det["date"].min()
@@ -29,18 +44,27 @@ def score(result, cells, scenarios, n_days, warmup=15):
         if not specs:
             continue
         days_hit, days_tot, cells_hit, rca_ok, rca_n = 0, 0, 0, 0, 0
-        first = []
+        sig_hit, sig_tot = 0, 0
+        first, first_sig = [], []
         for s in specs:
             d = det[(det.cell_id == s.cell_id) & (det.day >= s.start_day)]
             days_tot += len(d)
             days_hit += int(d["is_anomaly"].sum())
+            sd = significant_day(s)
+            ds = d[d.day >= sd]
+            sig_tot += len(ds)
+            sig_hit += int(ds["is_anomaly"].sum())
             a = alerts[(alerts.cell_id == s.cell_id) & (alerts.day >= s.start_day)] if not alerts.empty else alerts
             cells_hit += int(len(a) >= 3)
             first.append(float(a["day"].min() - s.start_day) if len(a) else np.nan)
+            first_sig.append(float(max(a["day"].min() - sd, 0)) if len(a) else np.nan)
             if len(a) and "top_cause" in a:
                 rca_ok += int(a["top_cause"].isin(RCA_OK.get(kind, {kind})).sum())
                 rca_n += len(a)
         row[f"det_days_{kind}"] = days_hit / days_tot if days_tot else np.nan
+        if kind in SIGNIFICANT:
+            row[f"det_days_sig_{kind}"] = sig_hit / sig_tot if sig_tot else np.nan
+            row[f"first_day_sig_{kind}"] = float(np.nanmedian(first_sig)) if np.isfinite(first_sig).any() else np.nan
         row[f"det_cells_{kind}"] = cells_hit / len(specs)
         row[f"rca_{kind}"] = rca_ok / rca_n if rca_n else np.nan
         if kind in RCA_OK:

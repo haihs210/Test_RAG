@@ -70,3 +70,20 @@ def test_drift_thresholds_calibrated_separately():
     assert new.ssi_cusum_h > cfg.ssi_cusum_h
     assert new.ref_ssi_alert_threshold is not None and new.ref_ssi_alert_threshold < cfg.ssi_detrended_alert_threshold
     assert abs((d["ref_ssi"] < new.ref_ssi_alert_threshold).mean() - 0.01) < 0.006
+
+
+def test_group_f_thresholds_calibrated():
+    import numpy as np
+    import pandas as pd
+    from coverage_intelligence import CFSCDConfig
+    from coverage_intelligence.calibration import calibrate_thresholds
+    rng = np.random.default_rng(0)
+    n = 2000
+    d = pd.DataFrame({"baseline_source": "own", "radial_inner_db": rng.normal(0, 2.5, n),
+                      "radial_outer_db": rng.normal(0, 2.5, n), "radial_slope_db": rng.normal(0, 2.5, n),
+                      "shift_mass_lost": rng.uniform(0, 0.4, n), "shift_rsrp_delta_db": 0.0})
+    cfg = CFSCDConfig(radial_profile=True, sample_shift=True)
+    new, rep = calibrate_thresholds(d, cfg, target_rate=0.02)
+    assert new.radial_min_drop_db > cfg.radial_min_drop_db
+    assert new.shift_min_mass > cfg.shift_min_mass
+    assert {"radial_min_drop_db", "shift_min_mass"} <= set(rep["tham_so"])

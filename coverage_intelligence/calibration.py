@@ -26,6 +26,8 @@ from .config import CFSCDConfig
 
 
 def _q(s: pd.Series, q: float) -> float:
+    if s is None:
+        return np.nan
     s = pd.to_numeric(s, errors="coerce").dropna()
     return float(np.quantile(s, q)) if len(s) else np.nan
 
@@ -45,6 +47,8 @@ LIMITS = {
     "local_min_drop_db": 10.0,
     "ref_local_min_drop_db": 12.0,
     "ssi_cusum_h": 25.0,
+    "radial_min_drop_db": 10.0,
+    "shift_min_mass": 0.5,
 }
 
 
@@ -112,6 +116,34 @@ def calibrate_thresholds(
             cur = cfg.ref_local_min_drop_db if cfg.ref_local_min_drop_db is not None else cfg.local_min_drop_db
             score = (-d["ref_local_drop_db"]).where(d["ref_local_n_bins"] >= cfg.local_min_cluster_bins).fillna(0.0)
             tighten("ref_local_min_drop_db", cur, _q(score, 1 - t3), True, "Cum suy giam so voi 4 tuan truoc (dB)")
+
+    # Nhom F: dung chung nguong cho so sanh hang ngay va so voi 4 tuan truoc
+    def _radial_score(prefix):
+        cols = [f"{prefix}radial_inner_db", f"{prefix}radial_outer_db", f"{prefix}radial_slope_db"]
+        if not all(c in d for c in cols):
+            return None
+        return pd.concat([-d[cols[0]], -d[cols[1]], d[cols[2]].abs()], axis=1).max(axis=1).fillna(0.0)
+
+    if cfg.radial_profile:
+        props = [_q(_radial_score(""), 1 - target_rate)] if _radial_score("") is not None else []
+        if cfg.drift_detection and _radial_score("ref_") is not None:
+            props.append(_q(_radial_score("ref_"), 1 - t3))
+        if props:
+            tighten("radial_min_drop_db", cfg.radial_min_drop_db, float(np.nanmax(props)), True,
+                    "Ho so theo khoang cach: RSRP vung gan/xa doi (dB)")
+
+    def _shift_score(prefix):
+        if f"{prefix}shift_mass_lost" not in d:
+            return None
+        ok = d[f"{prefix}shift_rsrp_delta_db"] > -cfg.shift_max_rsrp_drop_db
+        return d[f"{prefix}shift_mass_lost"].where(ok).fillna(0.0)
+
+    if cfg.sample_shift and _shift_score("") is not None:
+        props = [_q(_shift_score(""), 1 - target_rate)]
+        if cfg.drift_detection and _shift_score("ref_") is not None:
+            props.append(_q(_shift_score("ref_"), 1 - t3))
+        tighten("shift_min_mass", cfg.shift_min_mass, float(np.nanmax(props)), True,
+                "Dich chuyen mau: ty trong mau baseline cua cum mat mau")
 
     report = pd.DataFrame(rows)
     report["ty_le_muc_tieu"] = target_rate

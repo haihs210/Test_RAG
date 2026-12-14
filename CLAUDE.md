@@ -241,6 +241,39 @@ last longer than ~2 weeks, so daily SSI/local clusters stop alerting.
   evaluate with `--n-days 56`); `evaluation.RCA_OK` maps them to
   AZIMUTH_DRIFT / SHADOWING and reports `first_day_*`.
 
+### Group F: extra votes (`detection.py`, opt-in, on in `real_data_config`)
+
+Added after a per-day miss analysis on synthetic data (4 seeds, 56 days):
+- F1 `radial_profile_flags` (`radial_profile`): rings split at the baseline's
+  traffic median into near/far zones; votes when either zone's RSRP drops
+  >= `radial_min_drop_db` (3) or far-minus-near changes by that much (z >= 3
+  from bin MADs). Tilt-down/power drop leaves the cell-wide mean RSRP flat
+  (edge UEs move to other cells; surviving far samples stay strong) and
+  detrended SSI removes per-ring change, so before F1 only the local cluster
+  saw it. Normal cells: |zone change| <= ~1.6 dB. Tilt 77% -> 97%.
+- F2 `sample_shift_flags` (`sample_shift`): clusters of bins that lost
+  >= 50% of their expected sample share (Poisson z <= -3, >= 10% of baseline
+  mass) while the remaining samples' RSRP did not drop - another cell/site
+  took the area. Neighbor change 39% -> 96%. Such alerts get
+  `alert_class="info"` (top cause NEIGHBOR_CHANGE) and are counted separately
+  on the dashboard.
+- Both also run against the 4-week reference and add to `drift_votes`
+  (still >= 2); RCA maps `ref_radial_*`/`ref_shift_*` for drift alerts and
+  uses radial/shift evidence (radial boosts TILT_POWER_DRIFT unless samples
+  collapsed; radial damps NEIGHBOR_CHANGE).
+- F3 `peer_persistence_bypass_radius` (0.5): a cell on the peer baseline whose
+  radius exceeds peers by >= 50% with the rule vote alerts without waiting for
+  persistence (`peer_bypass`; normal cells vs peers stay within +/-10%).
+  Overshoot 67% -> 100%. `peer_bypass_new_cells_only` (on in
+  `real_data_config`) limits it to cells first seen after the period start:
+  real cells' radius vs peers spreads widely (4.5% of pseudo-day cell-days).
+- `calibration` also tightens `radial_min_drop_db` and `shift_min_mass`
+  (daily and 4-week-reference scores; limits 10 dB / 0.5).
+- F4 `evaluation.significant_day`: gradual scenarios also scored from the
+  day the change is large enough (shadow >= 6 dB, rotation >= 15 deg):
+  `det_days_sig_*`, `first_day_sig_*`.
+FPR stays 0.0% (weekend 0.1%); variants V14-V16 in `eval_detection_variants.py`.
+
 ### Scale (`run_batched`)
 
 HCM alone has ~26k 4G cells; the wide ring x direction table (408 bins) for
@@ -264,6 +297,9 @@ data is too noisy (e.g. pseudo-days) and is flagged in the report.
 `min_baseline_days` of the period are a warm-up (old cells have no own
 baseline, only peer): shaded on charts and kept out of the priority/alert
 tables, except OVERSHOOT, which is meant to be caught via peer comparison.
+KPI cards show alerting cells, incident episodes (`alert_episodes`: same-cell
+alert days <= 3 days apart; "info" episodes separate) and cell-days; the
+detector chart counts episodes, not cell-days (long incidents inflate the latter).
 `peer_shape_votes=False` (drop shape votes under peer baseline) was tried and
 rejected: it kills OVERSHOOT detection (100% -> 0%). `snapshot_dashboard.py`
 (+ `scripts/build_real_dashboard.py`) renders a single real log without

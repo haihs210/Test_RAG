@@ -181,13 +181,15 @@ pipeline downstream of feature extraction operate on a table sized
 network-wide detection tractable, and it's a property of the algorithm's
 design, not something added here.
 
-## Real-data operation (groups A-E)
+## Real-data operation (groups A-F)
 
 `config.real_data_config()` turns on everything built after running on real
 Mentor logs: cleaning and hotspot capping, time-weighted 3-layer
 fingerprints with 50 m rings, detrended SSI plus local drop clusters,
 weekday/weekend baselines, 2-of-3-day persistence, 7-cause RCA (with ENM CM
-changes), split CHS, and drift detection against a 4-week-old reference.
+changes), split CHS, drift detection against a 4-week-old reference, and
+group F votes (near/far zone RSRP profile for tilt/power, sample-share shift
+for a new site taking the area, immediate alert for an overshooting new cell).
 
 ```bash
 # Many days of logs for a whole city: per-file cache, cell batches, auto-calibration

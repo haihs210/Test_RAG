@@ -32,10 +32,11 @@ from coverage_intelligence.synthetic import generate_demo_dataset  # noqa: E402
 
 # Ket qua danh gia 4 seed (scripts/eval_detection_variants.py), xem CLAUDE.md
 EVAL_NOTE = ("Đây là một bộ dữ liệu (1 seed). Đánh giá 4 seed, 56 ngày, có trạm mới chiếm vùng, anten xoay dần, "
-             "vật cản lớn dần và hiệu ứng cuối tuần, cấu hình gốc → cải tiến C+D+E: che chắn 31% → 96%, tilt/công suất "
-             "24% → 77%, lệch azimuth 22% → 96%, trạm mới chiếm vùng 6% → 39%, anten xoay dần 48% → 81%, vật cản lớn "
-             "dần 0% → 57%, báo động giả 0,1% → 0,0%. Overshoot mô phỏng chỉ có 3 ngày dữ liệu nên với xác nhận 2/3 "
-             "ngày còn 67% số ngày.")
+             "vật cản lớn dần và hiệu ứng cuối tuần, cấu hình gốc → cải tiến C+D+E+F: che chắn 31% → 97%, tilt/công suất "
+             "24% → 97%, lệch azimuth 22% → 96%, overshoot 100% → 100%, trạm mới chiếm vùng 6% → 96%, anten xoay dần "
+             "48% → 81% (97% từ khi xoay ≥ 15°), vật cản lớn dần 0% → 57% (85% từ khi suy hao ≥ 6 dB), báo động giả "
+             "0,1% → 0,0%. Với kịch bản thay đổi từ từ, những ngày đầu thay đổi còn nhỏ hơn dao động bình thường nên "
+             "không thể và không nên báo.")
 
 
 def main():
@@ -85,7 +86,8 @@ def main():
     # (CHS "time_share" khong dung cho mo phong: muc RSRP tuyet doi khong thuc te.)
     improved = dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
                     baseline_day_type="weekday_weekend", persistence_days=2,
-                    drift_detection=True, local_pool_days=3)
+                    drift_detection=True, local_pool_days=3,
+                    radial_profile=True, sample_shift=True, peer_persistence_bypass_radius=0.5)
     pipeline = CoverageIntelligencePipeline(CFSCDConfig(**improved) if args.improved else CFSCDConfig())
     result = pipeline.run(ue_reports, cells, alarms)
     compare_html = ""
@@ -98,11 +100,16 @@ def main():
         def pc(v):
             return "–" if pd.isna(v) else f"{v:.0%}"
 
+        sig_lab = {"AZIMUTH_CREEP": "– tính từ khi xoay ≥ 15°", "SHADOW_GROWTH": "– tính từ khi suy hao ≥ 6 dB"}
         for k in KINDS:
             if f"det_days_{k}" in s_new:
                 rows.append(f"<tr><td>{labels.get(k, k)}</td>"
                             f"<td>{pc(s_old[f'det_days_{k}'])}</td><td><b>{pc(s_new[f'det_days_{k}'])}</b></td>"
                             f"<td>{pc(s_old[f'rca_{k}'])}</td><td><b>{pc(s_new[f'rca_{k}'])}</b></td></tr>")
+            if f"det_days_sig_{k}" in s_new:
+                rows.append(f"<tr><td style='padding-left:24px;color:#616161'>{sig_lab[k]}</td>"
+                            f"<td>{pc(s_old[f'det_days_sig_{k}'])}</td><td><b>{pc(s_new[f'det_days_sig_{k}'])}</b></td>"
+                            "<td></td><td></td></tr>")
         rows.append(f"<tr><td>Báo động giả (cell-ngày bình thường)</td><td>{s_old['fpr']:.2%}</td>"
                     f"<td><b>{s_new['fpr']:.2%}</b></td><td></td><td></td></tr>")
         rows.append(f"<tr><td>Báo động giả – riêng thứ 7, CN</td><td>{s_old['fpr_weekend']:.2%}</td>"
@@ -126,7 +133,8 @@ def main():
     print("[3/3] Building HTML dashboard...")
     dash_path = os.path.join(args.out, "dashboard.html")
     sub = ("CF-SCD – dữ liệu mô phỏng – chương trình đã cải tiến (nhóm C: SSI bỏ xu hướng, cụm suy giảm cục bộ, "
-           "bỏ phiếu 2/4; nhóm D: baseline theo loại ngày, xác nhận 2/3 ngày, RCA mới; nhóm E: phát hiện thay đổi từ từ)"
+           "bỏ phiếu 2/4; nhóm D: baseline theo loại ngày, xác nhận 2/3 ngày, RCA mới; nhóm E: phát hiện thay đổi từ từ; "
+           "nhóm F: hồ sơ theo khoảng cách, dịch chuyển mẫu, trạm mới báo ngay)"
            if args.improved else "CF-SCD – dữ liệu mô phỏng (demo)")
     if args.realistic:
         sub += " – có trạm mới chiếm vùng, anten xoay dần, vật cản lớn dần và hiệu ứng cuối tuần"

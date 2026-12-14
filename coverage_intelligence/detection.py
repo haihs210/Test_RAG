@@ -410,7 +410,7 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
 
 
 def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFrame, cfg: CFSCDConfig,
-                  local_df: pd.DataFrame = None) -> pd.DataFrame:
+                  local_df: pd.DataFrame = None, extra_dfs=()) -> pd.DataFrame:
     """Hop nhat ket qua cua 3 bo phat hien (rule-based, SSI, time-series)
     bang co che bo phieu da so: moi bo phat hien la MOT phieu (rule_flag,
     ssi_flag, ts_flag), tong so phieu "co" duoc cong lai thanh ``votes``.
@@ -430,6 +430,12 @@ def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFra
     else:
         shape_votes = shape.astype(int)
     out["votes"] = out["rule_flag"].astype(int) + shape_votes + out["ts_flag"].astype(int)
+    # Nhom F: phieu ho so theo khoang cach (radial_flag), dich chuyen mau (shift_flag)
+    for df in extra_dfs:
+        out = out.join(df)
+        for c in ("radial_flag", "shift_flag"):
+            if c in df:
+                out["votes"] = out["votes"] + out[c].fillna(False).astype(int)
     out["is_anomaly"] = out["votes"] >= cfg.ensemble_votes_required
     out["outage_bypass"] = False
     if cfg.outage_bypass_sample_drop is not None and "sample_drop_pct" in out:
@@ -437,4 +443,155 @@ def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFra
         bypass = out["sample_drop_pct"].fillna(0) >= cfg.outage_bypass_sample_drop
         out["outage_bypass"] = bypass
         out["is_anomaly"] = out["is_anomaly"] | bypass
+    return out
+
+
+def _bin_arrays(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline"):
+    idx = ring_direction.index
+    mean_cols = [c for c in ring_direction.columns if c.endswith("_mean")]
+    count_cols = [c for c in ring_direction.columns if c.endswith("_count")]
+    curr = ring_direction[mean_cols].to_numpy(dtype=float)
+    ccount = np.nan_to_num(ring_direction[count_cols].to_numpy(dtype=float))
+    bmed = baseline.median.reindex(idx)
+    med = bmed[mean_cols].to_numpy(dtype=float)
+    mad = baseline.mad.reindex(idx)[mean_cols].to_numpy(dtype=float)
+    bcount = np.nan_to_num(bmed[count_cols].to_numpy(dtype=float))
+    valid = baseline.is_valid.reindex(idx, fill_value=False).to_numpy()
+    return curr, ccount, med, mad, bcount, valid
+
+
+def radial_profile_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline", cfg: CFSCDConfig) -> pd.DataFrame:
+    """F1 - phieu "ho so theo khoang cach".
+
+    Chia cac ring thanh vung GAN va vung XA tai trung vi luu luong cua
+    baseline (moi vung ~ mot nua so mau). Voi moi vung: chenh lech RSRP trung
+    binh (hien tai - baseline) cua cac o du mau, trong so = so mau baseline.
+    Bao khi vung gan hoac vung xa giam >= ``radial_min_drop_db`` so voi
+    baseline, HOAC chenh lech xa - gan doi >= nguong (ho so doc/thoai hon), va
+    |z| >= nguong
+    (z = chenh lech / sai so chuan tu MAD tung o).
+
+    Cot: ``radial_outer_db``, ``radial_inner_db``, ``radial_slope_db`` (xa -
+    gan), ``radial_outer_share_change`` (ty trong mau vung xa hien tai / baseline
+    - 1), ``radial_flag``."""
+    n_dirs = cfg.n_direction_sectors
+    curr, ccount, med, mad, bcount, valid = _bin_arrays(ring_direction, baseline)
+    n, nb = curr.shape
+    n_rings = nb // n_dirs
+    sl = slice(0, n_rings * n_dirs)
+    ok = (ccount >= cfg.local_min_count) & (bcount >= cfg.local_min_count) & ~np.isnan(curr) & ~np.isnan(med)
+    w = np.where(ok, bcount, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    diff = np.where(ok, curr - med, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    s = np.maximum(np.nan_to_num(mad, nan=cfg.local_mad_floor_db), cfg.local_mad_floor_db)
+    s = np.where(ok, s, 0.0)[:, sl].reshape(n, n_rings, n_dirs)
+    # Vung xa: ring co diem giua luy ke luu luong baseline >= 50%
+    mass = bcount[:, sl].reshape(n, n_rings, n_dirs).sum(axis=2)
+    tot = mass.sum(axis=1, keepdims=True)
+    cum_mid = (np.cumsum(mass, axis=1) - mass / 2) / np.where(tot > 0, tot, 1.0)
+    outer = cum_mid >= 0.5
+
+    def zone(mask):
+        wz = (w * mask[:, :, None]).reshape(n, -1)
+        dz = diff.reshape(n, -1)
+        sz = s.reshape(n, -1)
+        sw = wz.sum(axis=1)
+        safe = np.where(sw > 0, sw, 1.0)
+        m = np.where(sw > 0, (wz * dz).sum(axis=1) / safe, np.nan)
+        se = np.where(sw > 0, np.sqrt((wz ** 2 * sz ** 2).sum(axis=1)) / safe, np.nan)
+        return m, se
+
+    mo, se_o = zone(outer)
+    mi, se_i = zone(~outer)
+    slope = mo - mi
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z_o = mo / se_o
+        z_s = slope / np.sqrt(se_o ** 2 + se_i ** 2)
+    cm = ccount[:, sl].reshape(n, n_rings, n_dirs).sum(axis=2)
+    ct = cm.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        share_now = (cm * outer).sum(axis=1) / np.where(ct > 0, ct, np.nan)
+        share_base = (mass * outer).sum(axis=1) / np.where(tot[:, 0] > 0, tot[:, 0], np.nan)
+        share_change = share_now / share_base - 1.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z_i = mi / se_i
+    thr, zt = cfg.radial_min_drop_db, cfg.radial_z_threshold
+    # Mau con lai o vung xa thuong van "song tot" (UE mat song da chuyen di),
+    # nen tilt/cong suat the hien chu yeu o vung GAN giam hoac ho so doi doc.
+    flag = valid & (
+        ((np.nan_to_num(mo) <= -thr) & (np.nan_to_num(z_o) <= -zt))
+        | ((np.nan_to_num(mi) <= -thr) & (np.nan_to_num(z_i) <= -zt))
+        | ((np.abs(np.nan_to_num(slope)) >= thr) & (np.abs(np.nan_to_num(z_s)) >= zt))
+    )
+    return pd.DataFrame({"radial_outer_db": mo, "radial_inner_db": mi, "radial_slope_db": slope,
+                         "radial_outer_share_change": share_change, "radial_flag": flag},
+                        index=ring_direction.index)
+
+
+def sample_shift_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaseline", cfg: CFSCDConfig) -> pd.DataFrame:
+    """F2 - phieu "dich chuyen mau".
+
+    Voi moi o: ty trong mau hien tai so voi ty trong mau baseline (chuan
+    hoa theo tong mau cua cell trong ngay - khong nhay voi luu luong chung).
+    O "mat mau" khi con <= (1 - ``shift_min_loss``) ky vong va z Poisson <=
+    -nguong. Gom o lien ke thanh cum; bao khi cum chiem >= ``shift_min_mass``
+    so mau baseline va RSRP gop cua cac mau CON LAI trong cum khong giam qua
+    ``shift_max_rsrp_drop_db`` (song cua cell khong doi -> luu luong bi cell
+    / tram khac lay, khong phai che chan hay tilt).
+
+    Cot: ``shift_mass_lost`` (ty trong mau baseline cua cum), ``shift_loss``
+    (ty le mau mat trong cum), ``shift_rsrp_delta_db``, vi tri cum, ``shift_flag``."""
+    n_dirs = cfg.n_direction_sectors
+    idx = ring_direction.index
+    curr, ccount, med, mad, bcount, valid = _bin_arrays(ring_direction, baseline)
+    n, nb = curr.shape
+    n_rings = nb // n_dirs
+    ct = ccount.sum(axis=1, keepdims=True)
+    bt = bcount.sum(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        expected = bcount / np.where(bt > 0, bt, np.nan) * ct
+        z = (ccount - expected) / np.sqrt(np.maximum(expected, 1.0))
+        lost = (bcount >= 2 * cfg.local_min_count) & (ccount <= (1 - cfg.shift_min_loss) * expected) \
+            & (np.nan_to_num(z) <= -cfg.shift_z_threshold)
+    edges = list(cfg.ring_edges_m) + [np.inf]
+    sector = 360.0 / n_dirs
+    keys = ["shift_mass_lost", "shift_loss", "shift_rsrp_delta_db", "shift_ring_start_m", "shift_ring_end_m",
+            "shift_dir_start_deg", "shift_dir_end_deg"]
+    res = {k: np.full(n, np.nan) for k in keys}
+    flag = np.zeros(n, dtype=bool)
+    sl = slice(0, n_rings * n_dirs)
+    for i in np.nonzero(valid & lost.any(axis=1) & (bt[:, 0] > 0))[0]:
+        m = lost[i, sl].reshape(n_rings, n_dirs)
+        bc = bcount[i, sl].reshape(n_rings, n_dirs)
+        cc = ccount[i, sl].reshape(n_rings, n_dirs)
+        ex = expected[i, sl].reshape(n_rings, n_dirs)
+        cu = curr[i, sl].reshape(n_rings, n_dirs)
+        md = med[i, sl].reshape(n_rings, n_dirs)
+        best = None
+        for comp in _clusters(m):
+            rs = np.array([c[0] for c in comp])
+            ds = np.array([c[1] for c in comp])
+            mass_c = float(bc[rs, ds].sum() / bt[i, 0])
+            if best is None or mass_c > best[0]:
+                best = (mass_c, rs, ds)
+        mass_c, rs, ds = best
+        loss = 1.0 - float(cc[rs, ds].sum() / max(ex[rs, ds].sum(), 1e-9))
+        has = (cc[rs, ds] > 0) & ~np.isnan(cu[rs, ds]) & ~np.isnan(md[rs, ds])
+        n_left = float(cc[rs, ds][has].sum())
+        delta = float(np.sum(cc[rs, ds][has] * (cu[rs, ds][has] - md[rs, ds][has])) / n_left) if n_left > 0 else np.nan
+        res["shift_mass_lost"][i] = mass_c
+        res["shift_loss"][i] = loss
+        res["shift_rsrp_delta_db"][i] = delta
+        res["shift_ring_start_m"][i] = edges[int(rs.min())]
+        res["shift_ring_end_m"][i] = edges[int(rs.max()) + 1]
+        dset = sorted(set(int(x) for x in ds))
+        gaps = [((dset[(k + 1) % len(dset)] - dset[k]) % n_dirs, k) for k in range(len(dset))]
+        gap, k = max(gaps)
+        start = dset[(k + 1) % len(dset)] if len(dset) > 1 else dset[0]
+        span = n_dirs - gap + 1 if len(dset) > 1 else 1
+        res["shift_dir_start_deg"][i] = start * sector
+        res["shift_dir_end_deg"][i] = ((start + span) * sector) % 360 or 360.0
+        flag[i] = (mass_c >= cfg.shift_min_mass and n_left >= cfg.local_min_count
+                   and delta > -cfg.shift_max_rsrp_drop_db)
+    out = pd.DataFrame(res, index=idx)
+    out["shift_flag"] = flag
     return out

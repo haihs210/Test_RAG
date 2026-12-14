@@ -262,6 +262,24 @@ def _score_patterns(
         # lop radio con nguyen -> khong phai anten/cong suat cua chinh cell
         scores["TILT_POWER_DRIFT"] *= 0.7
 
+    # --- Nhom F: ho so theo khoang cach (F1) va dich chuyen mau (F2) ---
+    def _num(k):
+        v = row.get(k)
+        return 0.0 if v is None or pd.isna(v) else float(v)
+
+    radial = max(-_num("radial_inner_db"), -_num("radial_outer_db"), abs(_num("radial_slope_db")), 0.0)
+    if radial > 0:
+        # Song cua chinh cell doi DEU theo khoang cach (moi huong): tilt/cong
+        # suat; khong phai tram khac lay vung (RSRP tung o khi do khong doi).
+        broad = 1.0 - min(max(frac_degraded - frac_improved, 0.0), 0.6) / 0.6 * 0.5 if frac_degraded < 0.6 else 1.0
+        # mat mau manh -> mat song (RSRP mau con lai giam moi noi), khong cong
+        scores["TILT_POWER_DRIFT"] += 0.4 * min(radial / 5.0, 1.2) * broad * (1.0 - min(sample_drop / 0.4, 1.0))
+        scores["NEIGHBOR_CHANGE"] = scores.get("NEIGHBOR_CHANGE", 0.0) * (1.0 - 0.6 * min(radial / 4.0, 1.0))
+    if bool(row.get("shift_flag", False)):
+        stable = 1.0 if _num("shift_rsrp_delta_db") > -1.5 else 0.5
+        scores["NEIGHBOR_CHANGE"] = scores.get("NEIGHBOR_CHANGE", 0.0) + 0.4 * min(
+            _num("shift_mass_lost") / 0.15, 1.2) * stable * (1.0 - min(radial / 4.0, 1.0))
+
     # --- UL_INTERFERENCE (D2, can KPI): ty le gioi han cong suat UL tang
     # hoac PUSCH SINR giam ro so voi baseline trong khi RSRP (duong xuong)
     # khong giam dang ke. ---

@@ -39,6 +39,8 @@ from .detection import (
     ensemble_vote,
     local_change_flags,
     merge_baselines,
+    radial_profile_flags,
+    sample_shift_flags,
     rule_based_flags,
     time_series_flags,
 )
@@ -143,7 +145,10 @@ def _apply_special_and_persistence(detection: pd.DataFrame, cfg: CFSCDConfig) ->
             r[i] = cnt
         run.loc[sub.index[order]] = r
     detection["anomaly_run_days"] = run
-    detection["is_anomaly"] = eligible & ((run >= k) | bypass)
+    fast = bypass
+    if "peer_bypass" in detection:
+        fast = fast | detection["peer_bypass"].astype(bool)
+    detection["is_anomaly"] = eligible & ((run >= k) | fast)
 
 
 class CoverageIntelligencePipeline:
@@ -270,7 +275,12 @@ class CoverageIntelligencePipeline:
             cols = list(pool_df.columns)
             local_df.loc[use_pool, cols] = pool_df.loc[use_pool, cols]
             local_df["local_pool_flag"] = pool_df["local_flag"]
-        detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df)
+        extra = []
+        if cfg.radial_profile:
+            extra.append(radial_profile_flags(ring_direction, eff_rd, cfg))
+        if cfg.sample_shift:
+            extra.append(sample_shift_flags(ring_direction, eff_rd, cfg))
+        detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df, extra)
         ref_scalar = ref_direction = ref_rd = None
         detection["drift_alert"] = False
         if cfg.drift_detection:
@@ -289,6 +299,15 @@ class CoverageIntelligencePipeline:
             detection = detection.join(cus).join(rssi[["ref_ssi", "ref_ssi_flag"]]).join(rloc)
             detection["drift_votes"] = (detection["ssi_cusum_flag"].astype(int) + detection["ref_ssi_flag"].astype(int)
                                         + detection["ref_local_flag"].fillna(False).astype(int))
+            # Nhom F: ho so theo khoang cach va dich chuyen mau so voi 4 tuan truoc
+            if cfg.radial_profile:
+                rrad = radial_profile_flags(ring_direction, ref_rd, cfg).add_prefix("ref_")
+                detection = detection.join(rrad[["ref_radial_outer_db", "ref_radial_inner_db", "ref_radial_slope_db", "ref_radial_flag"]])
+                detection["drift_votes"] += detection["ref_radial_flag"].fillna(False).astype(int)
+            if cfg.sample_shift:
+                rsh = sample_shift_flags(ring_direction, ref_rd, cfg).add_prefix("ref_")
+                detection = detection.join(rsh)
+                detection["drift_votes"] += detection["ref_shift_flag"].fillna(False).astype(int)
             detection["drift_alert"] = (detection["drift_votes"] >= cfg.drift_votes_required) & ~detection["is_anomaly"]
             detection["is_anomaly"] = detection["is_anomaly"] | detection["drift_alert"]
         if not cfg.peer_shape_votes:
@@ -319,6 +338,18 @@ class CoverageIntelligencePipeline:
             detection["day_type_warmup"] = warm
             bp = detection["outage_bypass"].astype(bool).to_numpy() if "outage_bypass" in detection else False
             detection.loc[warm & ~bp, "is_anomaly"] = False
+        detection["peer_bypass"] = False
+        if cfg.peer_persistence_bypass_radius is not None:
+            # F3: tram moi (so voi nhom peer) phu xa hon han peer -> bao ngay
+            peer = (eff_scalar.source.reindex(detection.index) == "peer").to_numpy()
+            detection["peer_bypass"] = peer & detection["rule_flag"].astype(bool).to_numpy() & (
+                detection["radius_change_signed"].fillna(0).to_numpy() >= cfg.peer_persistence_bypass_radius)
+            if cfg.peer_bypass_new_cells_only:
+                fs = first_seen if first_seen is not None else scalar.reset_index().groupby("cell_id")["date"].min()
+                d0 = fs.min()
+                cid = detection.index.get_level_values("cell_id")
+                new_cell = (pd.Series(cid).map(fs).to_numpy() > np.datetime64(d0))
+                detection["peer_bypass"] = detection["peer_bypass"].to_numpy() & new_cell
         _apply_special_and_persistence(detection, cfg)
         # Dang tich luy chuan moi sau "thay doi co chu dich": khong canh bao.
         detection["rebaseline_warmup"] = False
@@ -360,7 +391,7 @@ class CoverageIntelligencePipeline:
             ref_rule = rule_based_flags(scalar, ref_scalar, cfg)
             for c in ref_rule.columns:
                 det_ref[c] = ref_rule[c]
-            for c in [c for c in detection.columns if c.startswith("ref_local_")]:
+            for c in [c for c in detection.columns if c.startswith(("ref_local_", "ref_radial_", "ref_shift_"))]:
                 det_ref[c[len("ref_"):]] = detection[c]
             rca_drift = diagnose_alerts(
                 drift_keys, det_ref, scalar, direction, ref_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
@@ -485,7 +516,8 @@ class CoverageIntelligencePipeline:
         if "drift_alert" in anomalies and anomalies["drift_alert"].any():
             # Canh bao troi dan: vi tri suy giam lay tu cum so voi tham chieu.
             dr = anomalies["drift_alert"].astype(bool)
-            for c in [c for c in anomalies.columns if c.startswith("ref_local_") and c != "ref_local_flag"]:
+            for c in [c for c in anomalies.columns if c.startswith(("ref_local_", "ref_shift_", "ref_radial_"))
+                      and not c.endswith("_flag")]:
                 tgt = c[len("ref_"):]
                 if tgt in anomalies:
                     anomalies.loc[dr, tgt] = anomalies.loc[dr, c]
@@ -502,6 +534,10 @@ class CoverageIntelligencePipeline:
         alerts = alerts.merge(
             cells[["cell_id", "site_id", "band", "tech", "vendor", "province"]], on="cell_id", how="left"
         )
+        # F2: tram/cell khac chiem vung - song cua cell khong yeu di -> canh
+        # bao loai "thong tin" (xem xet toi uu, khong phai su co).
+        alerts["alert_class"] = np.where(alerts.get("top_cause", pd.Series("", index=alerts.index)) == "NEIGHBOR_CHANGE",
+                                         "info", "incident")
         return alerts.sort_values("chs")
 
 

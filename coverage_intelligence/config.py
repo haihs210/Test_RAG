@@ -219,6 +219,33 @@ class CFSCDConfig:
     ref_ssi_alert_threshold: Optional[float] = None
     ref_local_min_drop_db: Optional[float] = None
     local_pool_days: int = 1              # E3: gop n ngay cho bo cum (1 = tat)
+
+    # ===== Nhom F - bo sung phieu (mac dinh tat) =====
+    # F1: phieu "ho so theo khoang cach" - RSRP vung GAN / vung XA (moi vung
+    # nua luu luong baseline) giam so voi baseline, hoac chenh lech xa - gan
+    # doi (tilt cup / cong suat giam: RSRP trung binh toan cell gan nhu khong
+    # doi vi UE o ria chuyen sang cell khac; SSI bo xu huong loai mat thay doi
+    # theo ring). Mo phong, cell binh thuong: |chenh lech| <= 1,6 dB.
+    radial_profile: bool = False
+    radial_min_drop_db: float = 3.0
+    radial_z_threshold: float = 3.0
+    # F2: phieu "dich chuyen mau" - cum o mat >= shift_min_loss ty trong mau
+    # (Poisson z <= -shift_z_threshold) trong khi RSRP cac mau con lai KHONG
+    # giam (> -shift_max_rsrp_drop_db): luu luong bi tram/cell khac lay, song
+    # cua cell khong doi (tram moi chiem vung) - loai "thong tin", khong phai su co.
+    sample_shift: bool = False
+    shift_min_loss: float = 0.5
+    shift_z_threshold: float = 3.0
+    shift_max_rsrp_drop_db: float = 3.0
+    shift_min_mass: float = 0.10          # ty trong mau baseline toi thieu cua cum
+    # F3: cell dang so voi nhom peer (tram moi) ma ban kinh lon hon peer >=
+    # nguong nay va quy tac da bao -> canh bao ngay, khong cho xac nhan nhieu
+    # ngay (None = tat). Cell binh thuong so voi peer: |ban kinh| < 0,1.
+    peer_persistence_bypass_radius: Optional[float] = None
+    # Chi ap dung F3 cho cell XUAT HIEN SAU ngay dau cua ky du lieu (tram moi
+    # that). Du lieu that: ban kinh cac cell binh thuong lech nhom peer rat
+    # rong (mat do tram khac nhau), nen khong ap dung cho cell co tu dau ky.
+    peer_bypass_new_cells_only: bool = False
     chs_quality_mode: str = "mean"
     chs_quality_weights: dict = field(
         default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
@@ -327,6 +354,11 @@ def real_data_config(
         # Nhom E: thay doi hinh dang tu tu
         drift_detection=True,
         local_pool_days=3,
+        # Nhom F
+        radial_profile=True,
+        sample_shift=True,
+        peer_persistence_bypass_radius=0.5,
+        peer_bypass_new_cells_only=True,
     )
     params.update(overrides)
     return CFSCDConfig(**params)

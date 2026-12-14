@@ -74,11 +74,22 @@ def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
         cards += [("Chất lượng hiện tại", f"{(latest['chs_quality'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f"),
                   ("Ổn định / biến động", f"{(latest['chs_change'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f")]
     n_alert_cells = 0 if res.alerts.empty else res.alerts["cell_id"].nunique()
-    n_episodes = 0 if res.alerts.empty else alert_episodes(res.alerts).nunique()
+    n_episodes = n_info = 0
+    if not res.alerts.empty:
+        ep = alert_episodes(res.alerts)
+        n_episodes = ep.nunique()
+        if "alert_class" in res.alerts:
+            # dot "thong tin": moi ngay cua dot deu la tram moi chiem vung
+            cls = res.alerts["alert_class"].groupby(ep).agg(lambda s: (s == "info").all())
+            n_info = int(cls.sum())
     cards += [
         ("Số cell", f"{n_cells}", "#37474f"),
         ("Cell có cảnh báo", f"{n_alert_cells}", "#37474f"),
-        ("Đợt sự cố", f"{n_episodes}", "#37474f"),
+        ("Đợt sự cố", f"{n_episodes - n_info}", "#37474f"),
+    ]
+    if n_info:
+        cards.append(("Đợt thông tin (trạm khác chiếm vùng)", f"{n_info}", "#7cb342"))
+    cards += [
         ("Cell-ngày cảnh báo", f"{n_alerts}", "#78909c"),
     ]
     for cls in ["Excellent", "Good", "Warning", "Critical"]:
@@ -277,6 +288,12 @@ def _cause_label(c) -> str:
 def _fmt_location(r) -> str:
     """Vi tri cum suy giam cuc bo (neu co): '150-350 m, 60-120°, -9.8 dB'."""
     if not r.get("local_flag", False) or pd.isna(r.get("local_ring_start_m", np.nan)):
+        shift = bool(r.get("shift_flag", False)) or (bool(r.get("drift_alert", False)) and bool(r.get("ref_shift_flag", False)))
+        if shift and not pd.isna(r.get("shift_ring_start_m", np.nan)):
+            end = r["shift_ring_end_m"]
+            end_txt = "∞" if not np.isfinite(end) else f"{end:.0f}"
+            return (f'mất {r["shift_loss"]:.0%} mẫu: {r["shift_ring_start_m"]:.0f}–{end_txt} m, '
+                    f'{r["shift_dir_start_deg"]:.0f}–{r["shift_dir_end_deg"]:.0f}°')
         return ""
     end = r["local_ring_end_m"]
     end_txt = "∞" if not np.isfinite(end) else f"{end:.0f}"
@@ -286,11 +303,14 @@ def _fmt_location(r) -> str:
 
 def _votes_txt(r) -> str:
     parts = []
-    for col, lab in [("rule_flag", "Quy tắc"), ("ssi_flag", "SSI"), ("local_flag", "Cụm"), ("ts_flag", "Chuỗi TG")]:
+    for col, lab in [("rule_flag", "Quy tắc"), ("ssi_flag", "SSI"), ("local_flag", "Cụm"), ("ts_flag", "Chuỗi TG"),
+                     ("radial_flag", "Hồ sơ k/c"), ("shift_flag", "Dịch chuyển mẫu")]:
         if bool(r.get(col, False)):
             parts.append(lab)
     if bool(r.get("outage_bypass", False)):
         parts.append("Mất mẫu")
+    if bool(r.get("peer_bypass", False)):
+        parts.append("Trạm mới phủ xa (báo ngay)")
     return ", ".join(parts)
 
 
@@ -317,6 +337,7 @@ def _alerts_table_html(res: PipelineResult, top_n: int = 40) -> str:
         "CHS": a["chs"].round(1),
         "Hạng": a["chs_class"],
         "Nguyên nhân": a["top_cause"].map(_cause_label) if "top_cause" in a else "",
+        "Loại": a["alert_class"].map({"info": "Thông tin", "incident": "Sự cố"}) if "alert_class" in a else "",
         "Tin cậy": a["top_confidence"].round(2) if "top_confidence" in a else "",
         "Nguyên nhân 2": a["second_cause"].map(_cause_label) if "second_cause" in a else "",
         "Phạm vi": a["spatial_scope"].map({"localized": "Riêng cell", "wide-area": "Diện rộng"}) if "spatial_scope" in a else "",
@@ -345,6 +366,7 @@ def _priority_cells_html(res: PipelineResult, top_n: int = 50) -> str:
         "Số đợt": g["_ep"].nunique(),
         "CHS thấp nhất": g["chs"].min().round(1),
         "Nguyên nhân chính": g["top_cause"].agg(lambda s: _cause_label(s.value_counts().idxmax())),
+        "Loại": g["top_cause"].agg(lambda s: "Thông tin" if s.value_counts().idxmax() == "NEIGHBOR_CHANGE" else "Sự cố"),
         "Lần đầu": g["date"].min().dt.strftime("%Y-%m-%d"),
         "Gần nhất": g["date"].max().dt.strftime("%Y-%m-%d"),
         "Vị trí suy giảm (gần nhất)": g.apply(lambda x: next((t for t in x.iloc[::-1].apply(_fmt_location, axis=1) if t), "")),
@@ -424,7 +446,8 @@ def _fig_detector_votes(res: PipelineResult) -> Optional[go.Figure]:
     n_ep = a["_ep"].nunique()
     labels, vals, cd = [], [], []
     for col, lab in [("rule_flag", "Quy tắc (RSRP/bán kính/số mẫu)"), ("ssi_flag", "SSI (hình dạng)"),
-                     ("local_flag", "Cụm suy giảm cục bộ"), ("ts_flag", "Chuỗi thời gian (EWMA/CUSUM/STL)")]:
+                     ("local_flag", "Cụm suy giảm cục bộ"), ("ts_flag", "Chuỗi thời gian (EWMA/CUSUM/STL)"),
+                     ("radial_flag", "Hồ sơ theo khoảng cách (nhóm F)"), ("shift_flag", "Dịch chuyển mẫu (nhóm F)")]:
         if col in a:
             f = a[col].fillna(False).astype(bool)
             labels.append(lab)
@@ -439,7 +462,7 @@ def _fig_detector_votes(res: PipelineResult) -> Optional[go.Figure]:
                            text=[f"{v} đợt ({v / n_ep:.0%})" for v in vals], textposition="auto",
                            customdata=cd,
                            hovertemplate="%{y}: %{x} đợt; %{customdata} cell-ngày<extra></extra>"))
-    fig.update_layout(template="plotly_white", height=320,
+    fig.update_layout(template="plotly_white", height=170 + 38 * len(labels), uniformtext=dict(minsize=11, mode="show"),
                       title=f"Bộ phát hiện đã tham gia, tính theo đợt sự cố (tổng {n_ep} đợt)",
                       xaxis_title="Số đợt sự cố", margin=dict(l=260))
     fig.add_annotation(text="Mỗi cảnh báo cần ≥ 2 bộ đồng ý nên tổng các thanh vượt 100%.",
