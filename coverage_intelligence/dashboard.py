@@ -69,7 +69,9 @@ def _kpi_cards_html(res: PipelineResult, show_quality: bool = False) -> str:
     cards = [
         ("CHS toàn mạng", f"{network_chs:.1f}", "#37474f"),
     ]
-    if show_quality and "chs_quality" in latest:
+    if "chs_quality" in latest:
+        # CHS tach doi: chat luong hien tai (thanh phan chat luong tin hieu)
+        # va on dinh/bien dong (4 thanh phan con lai) - luon hien thi.
         wq = latest["sample_count"]
         cards += [("Chất lượng hiện tại", f"{(latest['chs_quality'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f"),
                   ("Ổn định / biến động", f"{(latest['chs_change'] * wq).sum() / max(wq.sum(), 1):.1f}", "#37474f")]
@@ -133,6 +135,50 @@ def _fig_chs_trend(res: PipelineResult, level_col: str) -> go.Figure:
     fig.add_hrect(y0=50, y1=70, fillcolor=CLASS_COLORS["Warning"], opacity=0.06, line_width=0)
     fig.add_hrect(y0=70, y1=100, fillcolor=CLASS_COLORS["Good"], opacity=0.06, line_width=0)
     return fig
+
+
+def _fig_chs_split_trend(res: PipelineResult) -> Optional[go.Figure]:
+    """CHS toan mang tach doi theo ngay (trung binh trong so luu luong):
+    CHS tong, chat luong hien tai (chs_quality) va on dinh/bien dong
+    (chs_change). Giup phan biet mang kem SAN hay vua THAY DOI."""
+    c = res.chs
+    if "chs_quality" not in c:
+        return None
+    if "sample_count" not in c:
+        c = c.join(res.fingerprints.scalar[["sample_count"]])
+    c = c.reset_index()
+    w = c["sample_count"].fillna(0).clip(lower=0)
+    rows = []
+    for d, g in c.assign(_w=w).groupby("date"):
+        tw = max(g["_w"].sum(), 1)
+        rows.append({"date": d, **{k: (g[k] * g["_w"]).sum() / tw for k in ("chs", "chs_quality", "chs_change")}})
+    t = pd.DataFrame(rows).sort_values("date")
+    fig = go.Figure()
+    for col, name, dash, color in [("chs", "CHS tổng", "solid", "#37474f"),
+                                   ("chs_quality", "Chất lượng hiện tại", "dash", "#1565c0"),
+                                   ("chs_change", "Ổn định / biến động", "dot", "#ef6c00")]:
+        fig.add_trace(go.Scatter(x=t["date"], y=t[col], mode="lines", name=name, line=dict(dash=dash, color=color, width=2)))
+    fig.update_layout(title="CHS toàn mạng tách đôi: chất lượng hiện tại và ổn định / biến động",
+                      xaxis_title="Ngày", yaxis_title="Điểm (0-100)", template="plotly_white", height=380)
+    fig.add_hrect(y0=0, y1=50, fillcolor=CLASS_COLORS["Critical"], opacity=0.06, line_width=0)
+    fig.add_hrect(y0=50, y1=70, fillcolor=CLASS_COLORS["Warning"], opacity=0.06, line_width=0)
+    fig.add_hrect(y0=70, y1=100, fillcolor=CLASS_COLORS["Good"], opacity=0.06, line_width=0)
+    return fig
+
+
+def _split_note(cfg: CFSCDConfig) -> str:
+    w = cfg.chs_weights
+    wq = w.get("signal_quality", 0.3) / max(sum(w.values()), 1e-9)
+    q = ("tỷ lệ thời gian sóng tốt/kém, CQI, giới hạn công suất uplink và tỷ lệ rớt cuộc gọi"
+         if cfg.chs_quality_mode == "time_share" else "mức RSRP trung bình quy đổi về thang 0–100")
+    return ('<p class="note"><b>CHS tách đôi.</b> <b>Chất lượng hiện tại</b> = thành phần chất lượng tín hiệu (' + q + '): '
+            'thấp nghĩa là cell <b>kém sẵn</b>, dù có thay đổi hay không. <b>Ổn định / biến động</b> = 4 thành phần còn lại '
+            '(ổn định vân tay, mức biến động, nguyên nhân RCA, ảnh hưởng): thấp nghĩa là cell <b>vừa thay đổi</b> so với bình thường. '
+            f'CHS tổng = {wq:.0%} chất lượng + {1 - wq:.0%} ổn định/biến động.'
+            + ('' if cfg.chs_quality_mode == "time_share" else
+               ' <b>Lưu ý:</b> ở chế độ này (dữ liệu mô phỏng), mức RSRP tuyệt đối không phản ánh mạng thật nên '
+               '"Chất lượng hiện tại" chỉ có ý nghĩa so sánh tương đối giữa các ngày; nên đọc chủ yếu phần ổn định / biến động.')
+            + '</p>')
 
 
 def _fig_chs_histogram(res: PipelineResult) -> go.Figure:
@@ -335,6 +381,8 @@ def _alerts_table_html(res: PipelineResult, top_n: int = 40) -> str:
         "Cell": a["cell_id"],
         "Băng": a.get("band", ""),
         "CHS": a["chs"].round(1),
+        "Chất lượng": a["chs_quality"].round(1) if "chs_quality" in a else "",
+        "Ổn định/biến động": a["chs_change"].round(1) if "chs_change" in a else "",
         "Hạng": a["chs_class"],
         "Nguyên nhân": a["top_cause"].map(_cause_label) if "top_cause" in a else "",
         "Loại": a["alert_class"].map({"info": "Thông tin", "incident": "Sự cố"}) if "alert_class" in a else "",
@@ -365,6 +413,8 @@ def _priority_cells_html(res: PipelineResult, top_n: int = 50) -> str:
         "Số ngày cảnh báo": g.size(),
         "Số đợt": g["_ep"].nunique(),
         "CHS thấp nhất": g["chs"].min().round(1),
+        "Chất lượng (TB)": g["chs_quality"].mean().round(1) if "chs_quality" in a else "",
+        "Ổn định/biến động thấp nhất": g["chs_change"].min().round(1) if "chs_change" in a else "",
         "Nguyên nhân chính": g["top_cause"].agg(lambda s: _cause_label(s.value_counts().idxmax())),
         "Loại": g["top_cause"].agg(lambda s: "Thông tin" if s.value_counts().idxmax() == "NEIGHBOR_CHANGE" else "Sự cố"),
         "Lần đầu": g["date"].min().dt.strftime("%Y-%m-%d"),
@@ -578,6 +628,7 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
 
     fw = _FigWriter()
     trend = fw(_shade(_fig_chs_trend(full, level_col)))
+    split = fw(_shade(_fig_chs_split_trend(full)))
     hist = fw(_fig_chs_histogram(full))
     by_cause = fw(_shade(_fig_alerts_by_cause(full)))
     votes = fw(_fig_detector_votes(res))
@@ -626,7 +677,7 @@ def build_dashboard(res: PipelineResult, cfg: CFSCDConfig, output_path: str, lev
                           "\"quen\" với trạng thái mới.</p>")
     sections = f"""
   <section><h2>Tổng quan mạng</h2>{note_html}{_kpi_cards_html(res, cfg.chs_quality_mode == "time_share")}</section>
-  <section><h2>Xu hướng Coverage Health Score</h2>{warm_note}{trend}</section>
+  <section><h2>Xu hướng Coverage Health Score</h2>{warm_note}{trend}{split}{_split_note(cfg)}</section>
   <section><h2>Phân bố CHS toàn mạng</h2>{hist}</section>
   <section><h2>Cảnh báo theo ngày và nguyên nhân</h2>{by_cause}{votes}</section>
   <section><h2>Cell cần ưu tiên xử lý</h2>{peer_note}{_priority_cells_html(res)}</section>
