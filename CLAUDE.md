@@ -274,6 +274,30 @@ Added after a per-day miss analysis on synthetic data (4 seeds, 56 days):
   `det_days_sig_*`, `first_day_sig_*`.
 FPR stays 0.0% (weekend 0.1%); variants V14-V16 in `eval_detection_variants.py`.
 
+### Group G: RCA accuracy (opt-in, on in `real_data_config`)
+
+Per-alert miss analysis showed two failure modes:
+- G1 `incident_freeze_days` (30): `find_outlier_dates` drops already-flagged
+  outlier days of the open run from the window used to judge later days (in
+  "all" day-type mode `_window_idx` then reaches back within
+  `baseline_lookback_days`). Without it a long outage became the baseline after
+  ~2 weeks (median of 14 days) and RCA on the noisy ~40-sample fingerprint
+  guessed other causes (outage RCA 70%). Runs longer than the cap are let into
+  the baseline (new normal) instead of being excluded forever.
+- G2 `rca_reference_fallback_conf` (0.5, `rca_reference_margin` 0.1, needs
+  `drift_detection`): "change" alerts with a weak top score are also scored
+  against the 4-week reference; the reference result wins if >= margin
+  higher. Gradual rotation looks like shadowing vs the 14-day baseline (only
+  the losing edge clears noise). `rca_reference` = "baseline"/"4w".
+- G3 `rca_min_confidence` (0.3): top score below it -> `top_cause =
+  "UNDETERMINED"` (guess kept in `top_cause_guess`). `evaluation.score` adds
+  `rca_und_*` and `rca_det_*` (accuracy on concluded alerts); `rca_*` counts
+  UNDETERMINED as wrong.
+4 seeds x 80 cells x 56 days, F -> F+G: outage RCA 70% -> 100%, shadowing 90%
+-> 98%, azimuth creep 73% -> 78% (87% of concluded, 10% undetermined; 84% with
+G1+G2 only), shadow growth 84% -> 88% (99% of concluded); G1 also raises
+shadow-growth detection 55% -> 61%. FPR unchanged. Variants V17-V19.
+
 ### Scale (`run_batched`)
 
 HCM alone has ~26k 4G cells; the wide ring x direction table (408 bins) for

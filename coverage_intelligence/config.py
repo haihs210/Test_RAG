@@ -246,6 +246,20 @@ class CFSCDConfig:
     # that). Du lieu that: ban kinh cac cell binh thuong lech nhom peer rat
     # rong (mat do tram khac nhau), nen khong ap dung cho cell co tu dau ky.
     peer_bypass_new_cells_only: bool = False
+    # Nhom G (do chinh xac RCA). G1: ngay ngoai lai lien tiep (dot su co dang
+    # mo) bi loai khoi cua so danh gia ngoai lai cua cac ngay sau ("dong bang"
+    # baseline), toi da ``incident_freeze_days`` ngay du lieu moi dot; qua muc
+    # do baseline duoc phep hap thu trang thai moi. None = tat (hanh vi cu:
+    # sau ~2 tuan su co, baseline hoc luon su co).
+    incident_freeze_days: Optional[int] = None
+    # G2: canh bao kenh "change" co diem RCA hang dau < nguong nay thi cham
+    # them so voi tham chieu 4 tuan truoc; lay ket qua tham chieu neu diem cao
+    # hon it nhat ``rca_reference_margin``. Can drift_detection.
+    rca_reference_fallback_conf: Optional[float] = None
+    rca_reference_margin: float = 0.1
+    # G3: diem hang dau < nguong -> top_cause = "UNDETERMINED" (nguyen nhan
+    # du doan giu o ``top_cause_guess``).
+    rca_min_confidence: Optional[float] = None
     chs_quality_mode: str = "mean"
     chs_quality_weights: dict = field(
         default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
@@ -359,6 +373,10 @@ def real_data_config(
         sample_shift=True,
         peer_persistence_bypass_radius=0.5,
         peer_bypass_new_cells_only=True,
+        # Nhom G
+        incident_freeze_days=30,
+        rca_reference_fallback_conf=0.5,
+        rca_min_confidence=0.3,
     )
     params.update(overrides)
     return CFSCDConfig(**params)

@@ -70,6 +70,12 @@ VARIANTS = {
                               drift_detection=True, local_pool_days=3),
                        "radial_profile": True, "sample_shift": True, "peer_persistence_bypass_radius": 0.5},
 }
+_F = VARIANTS["V16_V13_nhom_F"]
+VARIANTS.update({
+    "V17_F_G1_dong_bang": {**_F, "incident_freeze_days": 30},
+    "V18_F_G1G2": {**_F, "incident_freeze_days": 30, "rca_reference_fallback_conf": 0.5},
+    "V19_F_nhom_G": {**_F, "incident_freeze_days": 30, "rca_reference_fallback_conf": 0.5, "rca_min_confidence": 0.3},
+})
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--seeds", type=int, nargs="+", default=[3, 4, 5])

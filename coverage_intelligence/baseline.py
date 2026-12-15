@@ -52,6 +52,13 @@ def _window_idx(dates: np.ndarray, i: int, excl_mask: np.ndarray, day_type: np.n
     start = max(0, i - cfg.baseline_window_days)
     idx = np.arange(start, i)
     idx = idx[~excl_mask[idx]]
+    if cfg.incident_freeze_days and cfg.baseline_day_type != "weekday_weekend":
+        # G1: dot su co bi loai -> lui ve cac ngay truoc su co (trong
+        # baseline_lookback_days) thay vi de cua so co lai.
+        dn = _day_numbers(dates)
+        cand = np.arange(0, i)
+        cand = cand[(~excl_mask[cand]) & ((dn[i] - dn[cand]) <= cfg.baseline_lookback_days)]
+        idx = cand[-cfg.baseline_window_days:]
     if cfg.baseline_day_type == "weekday_weekend":
         dn = _day_numbers(dates)
         cand = np.arange(0, i)
@@ -163,8 +170,15 @@ def find_outlier_dates(
         # Duyet tung ngay i, xet "cua so" cac ngay TRUOC ngay i (khong gom
         # chinh ngay i) trong pham vi baseline_window_days gan nhat (cung loai
         # ngay neu baseline_day_type = "weekday_weekend").
+        # G1: ngay ngoai lai cua dot dang mo bi loai khoi cua so danh gia cac
+        # ngay sau (toi da incident_freeze_days ngay moi dot), de su co keo dai
+        # khong tro thanh "binh thuong" sau ~2 tuan.
+        freeze = cfg.incident_freeze_days
+        frozen = np.zeros(len(dates), dtype=bool)
+        run_len = 0
         for i in range(len(dates)):
-            window = values[_window_idx(dates, i, no_excl, day_type, cfg, allow_fallback=False)]
+            mask = (no_excl | frozen) if freeze else no_excl
+            window = values[_window_idx(dates, i, mask, day_type, cfg, allow_fallback=False)]
             if window.shape[0] < cfg.min_baseline_days:
                 # Chua du ngay lich su (it nhat min_baseline_days) de danh
                 # gia - bo qua, khong ket luan ngay i la ngoai lai hay khong.
@@ -179,7 +193,14 @@ def find_outlier_dates(
             if z > z_threshold:
                 # Lech qua nguong (mac dinh 3 lan MAD) => danh dau ngay nay
                 # la ngoai lai, se bi loai khoi baseline cua cac ngay sau.
+                run_len += 1
+                if freeze and run_len > freeze:
+                    # dot su co qua dai: cho baseline hap thu trang thai moi
+                    continue
                 cell_excluded.add(dates[i])
+                frozen[i] = True
+            else:
+                run_len = 0
     return excluded
 
 

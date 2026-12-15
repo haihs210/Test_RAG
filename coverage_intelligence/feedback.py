@@ -38,6 +38,7 @@ CAUSE_VI = {
     "OVERSHOOT": "Overshoot (phủ quá xa)",
     "NEIGHBOR_CHANGE": "Cell lân cận/trạm mới chiếm vùng",
     "UL_INTERFERENCE": "Nhiễu uplink",
+    "UNDETERMINED": "Chưa xác định",
 }
 CAUSE_FROM_VI = {v: k for k, v in CAUSE_VI.items()}
 REAL_CAUSES = list(CAUSE_VI.values()) + ["Thay đổi tham số (CM)", "Truyền dẫn/nguồn", "Khác"]

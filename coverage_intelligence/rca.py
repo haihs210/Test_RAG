@@ -46,6 +46,9 @@ RECOMMENDATIONS = {
                        "handover/CIO/neighbor gan day; neu la thay doi co chu dich thi xac nhan lam chuan moi.",
     "UL_INTERFERENCE": "Kiem tra nhieu uplink (RSSI/PUSCH interference, nguon nhieu ngoai), tham so p0/alpha; "
                        "doi chieu PM counter UL tren ENM.",
+    # G3: diem nguyen nhan hang dau qua thap
+    "UNDETERMINED": "Chua du bang chung de ket luan nguyen nhan: xem nguyen nhan du doan (top_cause_guess), "
+                    "vi tri suy giam va lich su cell; kiem tra tai cho neu canh bao keo dai.",
 }
 
 # D2: tu khoa ten tham so trong lich su thay doi cau hinh (ENM CM) -> cac

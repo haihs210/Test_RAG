@@ -46,7 +46,7 @@ from .detection import (
 )
 from .features import FingerprintTable, compute_fingerprints
 from .health_score import aggregate_health_score, compute_health_score
-from .rca import build_neighbor_index, diagnose_alerts
+from .rca import RECOMMENDATIONS, build_neighbor_index, diagnose_alerts
 
 
 @dataclass
@@ -384,21 +384,56 @@ class CoverageIntelligencePipeline:
             scalar_baseline=eff_scalar.median, cm_changes=cm_changes,
             ring_direction=ring_direction, rd_baseline=eff_rd, first_seen=first_seen,
         )
-        if drift_keys:
-            # Canh bao troi dan: chan doan so voi THAM CHIEU 4 tuan truoc (so voi
-            # baseline truot thi thay doi da bi "hap thu" nen dac trung rat nho).
+        det_ref = None
+        if ref_rd is not None and (drift_keys or cfg.rca_reference_fallback_conf is not None):
+            # Bang dac trung "so voi tham chieu 4 tuan" dung chung cho RCA drift va G2.
             det_ref = detection.copy()
             ref_rule = rule_based_flags(scalar, ref_scalar, cfg)
             for c in ref_rule.columns:
                 det_ref[c] = ref_rule[c]
             for c in [c for c in detection.columns if c.startswith(("ref_local_", "ref_radial_", "ref_shift_"))]:
                 det_ref[c[len("ref_"):]] = detection[c]
+        if not rca_df.empty:
+            rca_df["rca_reference"] = "baseline"
+        if drift_keys:
+            # Canh bao troi dan: chan doan so voi THAM CHIEU 4 tuan truoc (so voi
+            # baseline truot thi thay doi da bi "hap thu" nen dac trung rat nho).
             rca_drift = diagnose_alerts(
                 drift_keys, det_ref, scalar, direction, ref_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
                 scalar_baseline=ref_scalar.median, cm_changes=cm_changes,
                 ring_direction=ring_direction, rd_baseline=ref_rd, first_seen=first_seen,
             )
+            rca_drift["rca_reference"] = "4w"
             rca_df = pd.concat([rca_df, rca_drift], ignore_index=True)
+        if det_ref is not None and cfg.rca_reference_fallback_conf is not None and not rca_df.empty:
+            # G2: canh bao "change" ma RCA khong chac chan -> cham them so voi
+            # tham chieu 4 tuan (thay doi tu tu da bi baseline 14 ngay hap thu
+            # mot phan); lay ket qua tham chieu neu diem cao hon ro rang.
+            low = (rca_df["rca_reference"] == "baseline") & (rca_df["top_confidence"] < cfg.rca_reference_fallback_conf)
+            if low.any():
+                keys = list(zip(rca_df.loc[low, "cell_id"], rca_df.loc[low, "date"]))
+                valid = ref_rd.is_valid.reindex(pd.MultiIndex.from_tuples(keys)).fillna(False).to_numpy()
+                keys = [k for k, v in zip(keys, valid) if v]
+                if keys:
+                    alt = diagnose_alerts(
+                        keys, det_ref, scalar, direction, ref_direction, cells, alarms, neighbors, anomaly_lookup, cfg,
+                        scalar_baseline=ref_scalar.median, cm_changes=cm_changes,
+                        ring_direction=ring_direction, rd_baseline=ref_rd, first_seen=first_seen,
+                    ).set_index(["cell_id", "date"])
+                    cur = rca_df.set_index(["cell_id", "date"])
+                    better = alt.index[alt["top_confidence"].to_numpy() >=
+                                       cur.loc[alt.index, "top_confidence"].to_numpy() + cfg.rca_reference_margin]
+                    if len(better):
+                        cols = [c for c in alt.columns if c in cur.columns]
+                        cur.loc[better, cols] = alt.loc[better, cols]
+                        cur.loc[better, "rca_reference"] = "4w"
+                        rca_df = cur.reset_index()
+        if cfg.rca_min_confidence is not None and not rca_df.empty:
+            # G3: diem qua thap -> khong ket luan nguyen nhan
+            rca_df["top_cause_guess"] = rca_df["top_cause"]
+            und = rca_df["top_confidence"] < cfg.rca_min_confidence
+            rca_df.loc[und, "top_cause"] = "UNDETERMINED"
+            rca_df.loc[und, "recommendation"] = RECOMMENDATIONS["UNDETERMINED"]
 
         # ===== Buoc 6: Coverage Health Score =====
         # Luu y: compute_health_score tinh CHS cho TAT CA (cell, ngay) chu

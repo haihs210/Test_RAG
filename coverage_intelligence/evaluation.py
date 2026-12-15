@@ -43,7 +43,7 @@ def score(result, cells, scenarios, n_days, warmup=15):
         specs = [s for s in scenarios if s.kind == kind]
         if not specs:
             continue
-        days_hit, days_tot, cells_hit, rca_ok, rca_n = 0, 0, 0, 0, 0
+        days_hit, days_tot, cells_hit, rca_ok, rca_n, rca_und = 0, 0, 0, 0, 0, 0
         sig_hit, sig_tot = 0, 0
         first, first_sig = [], []
         for s in specs:
@@ -61,12 +61,16 @@ def score(result, cells, scenarios, n_days, warmup=15):
             if len(a) and "top_cause" in a:
                 rca_ok += int(a["top_cause"].isin(RCA_OK.get(kind, {kind})).sum())
                 rca_n += len(a)
+                rca_und += int((a["top_cause"] == "UNDETERMINED").sum())
         row[f"det_days_{kind}"] = days_hit / days_tot if days_tot else np.nan
         if kind in SIGNIFICANT:
             row[f"det_days_sig_{kind}"] = sig_hit / sig_tot if sig_tot else np.nan
             row[f"first_day_sig_{kind}"] = float(np.nanmedian(first_sig)) if np.isfinite(first_sig).any() else np.nan
         row[f"det_cells_{kind}"] = cells_hit / len(specs)
         row[f"rca_{kind}"] = rca_ok / rca_n if rca_n else np.nan
+        # G3: ty le "Chua xac dinh" va do dung tren cac canh bao co ket luan
+        row[f"rca_und_{kind}"] = rca_und / rca_n if rca_n else np.nan
+        row[f"rca_det_{kind}"] = rca_ok / (rca_n - rca_und) if rca_n > rca_und else np.nan
         if kind in RCA_OK:
             # so ngay tu khi bat dau troi den canh bao dau tien (trung vi; NaN = khong bat duoc)
             row[f"first_day_{kind}"] = float(np.nanmedian(first)) if np.isfinite(first).any() else np.nan

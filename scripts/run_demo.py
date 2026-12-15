@@ -35,7 +35,8 @@ EVAL_NOTE = ("Đây là một bộ dữ liệu (1 seed). Đánh giá 4 seed, 56 
              "vật cản lớn dần và hiệu ứng cuối tuần, cấu hình gốc → cải tiến C+D+E+F: che chắn 31% → 97%, tilt/công suất "
              "24% → 97%, lệch azimuth 22% → 96%, overshoot 100% → 100%, trạm mới chiếm vùng 6% → 96%, anten xoay dần "
              "48% → 81% (97% từ khi xoay ≥ 15°), vật cản lớn dần 0% → 57% (85% từ khi suy hao ≥ 6 dB), báo động giả "
-             "0,1% → 0,0%. Với kịch bản thay đổi từ từ, những ngày đầu thay đổi còn nhỏ hơn dao động bình thường nên "
+             "0,1% → 0,0%. Nhóm G (RCA), F → F+G: mất sóng 70% → 100%, che chắn 90% → 98%, anten xoay dần "
+             "73% → 78% (87% trên cảnh báo có kết luận, 10% “Chưa xác định”), vật cản lớn dần 84% → 88%. Với kịch bản thay đổi từ từ, những ngày đầu thay đổi còn nhỏ hơn dao động bình thường nên "
              "không thể và không nên báo.")
 
 
@@ -87,7 +88,8 @@ def main():
     improved = dict(ssi_mode="detrended", local_change=True, shape_votes="separate",
                     baseline_day_type="weekday_weekend", persistence_days=2,
                     drift_detection=True, local_pool_days=3,
-                    radial_profile=True, sample_shift=True, peer_persistence_bypass_radius=0.5)
+                    radial_profile=True, sample_shift=True, peer_persistence_bypass_radius=0.5,
+                    incident_freeze_days=30, rca_reference_fallback_conf=0.5, rca_min_confidence=0.3)
     pipeline = CoverageIntelligencePipeline(CFSCDConfig(**improved) if args.improved else CFSCDConfig())
     result = pipeline.run(ue_reports, cells, alarms)
     compare_html = ""
@@ -105,21 +107,24 @@ def main():
             if f"det_days_{k}" in s_new:
                 rows.append(f"<tr><td>{labels.get(k, k)}</td>"
                             f"<td>{pc(s_old[f'det_days_{k}'])}</td><td><b>{pc(s_new[f'det_days_{k}'])}</b></td>"
-                            f"<td>{pc(s_old[f'rca_{k}'])}</td><td><b>{pc(s_new[f'rca_{k}'])}</b></td></tr>")
+                            f"<td>{pc(s_old[f'rca_{k}'])}</td><td><b>{pc(s_new[f'rca_{k}'])}</b></td>"
+                            f"<td>{pc(s_new.get(f'rca_und_{k}'))}</td></tr>")
             if f"det_days_sig_{k}" in s_new:
                 rows.append(f"<tr><td style='padding-left:24px;color:#616161'>{sig_lab[k]}</td>"
                             f"<td>{pc(s_old[f'det_days_sig_{k}'])}</td><td><b>{pc(s_new[f'det_days_sig_{k}'])}</b></td>"
-                            "<td></td><td></td></tr>")
+                            "<td></td><td></td><td></td></tr>")
         rows.append(f"<tr><td>Báo động giả (cell-ngày bình thường)</td><td>{s_old['fpr']:.2%}</td>"
-                    f"<td><b>{s_new['fpr']:.2%}</b></td><td></td><td></td></tr>")
+                    f"<td><b>{s_new['fpr']:.2%}</b></td><td></td><td></td><td></td></tr>")
         rows.append(f"<tr><td>Báo động giả – riêng thứ 7, CN</td><td>{s_old['fpr_weekend']:.2%}</td>"
-                    f"<td><b>{s_new['fpr_weekend']:.2%}</b></td><td></td><td></td></tr>")
+                    f"<td><b>{s_new['fpr_weekend']:.2%}</b></td><td></td><td></td><td></td></tr>")
         compare_html = ("<section><h2>So sánh trước và sau cải tiến (cùng bộ dữ liệu, nhãn kịch bản thật)</h2>"
                         '<table class="alerts-table"><thead><tr><th>Kịch bản</th><th>Phát hiện – trước</th>'
-                        "<th>Phát hiện – sau</th><th>RCA đúng – trước</th><th>RCA đúng – sau</th></tr></thead><tbody>"
+                        "<th>Phát hiện – sau</th><th>RCA đúng – trước</th><th>RCA đúng – sau</th>"
+                        "<th>Chưa xác định – sau</th></tr></thead><tbody>"
                         + "".join(rows) + "</tbody></table>"
                         '<p style="font-size:12.5px;color:#616161">Phát hiện = tỷ lệ ngày sự cố có cảnh báo. '
                         "RCA đúng = tỷ lệ cảnh báo trong thời gian sự cố có nguyên nhân hàng đầu đúng kịch bản. "
+                        "Cảnh báo “Chưa xác định” (điểm nguyên nhân hàng đầu < 0,3) tính là không đúng. "
                         "“Trước” là cấu hình gốc; RCA đã sửa lỗi xếp hạng ở cả hai cột. "
                         + EVAL_NOTE + "</p></section>")
     print(f"      -> {len(result.alerts)} alerts on {result.fingerprints.scalar.index.get_level_values('cell_id').nunique()} cells "
@@ -134,7 +139,8 @@ def main():
     dash_path = os.path.join(args.out, "dashboard.html")
     sub = ("CF-SCD – dữ liệu mô phỏng – chương trình đã cải tiến (nhóm C: SSI bỏ xu hướng, cụm suy giảm cục bộ, "
            "bỏ phiếu 2/4; nhóm D: baseline theo loại ngày, xác nhận 2/3 ngày, RCA mới; nhóm E: phát hiện thay đổi từ từ; "
-           "nhóm F: hồ sơ theo khoảng cách, dịch chuyển mẫu, trạm mới báo ngay)"
+           "nhóm F: hồ sơ theo khoảng cách, dịch chuyển mẫu, trạm mới báo ngay; "
+           "nhóm G: đóng băng baseline khi sự cố kéo dài, RCA so tham chiếu 4 tuần, “Chưa xác định”)"
            if args.improved else "CF-SCD – dữ liệu mô phỏng (demo)")
     if args.realistic:
         sub += " – có trạm mới chiếm vùng, anten xoay dần, vật cản lớn dần và hiệu ứng cuối tuần"

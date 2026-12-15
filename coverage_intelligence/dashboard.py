@@ -309,11 +309,12 @@ CAUSE_LABELS = {
     "OVERSHOOT": "Overshoot (phủ quá xa)",
     "NEIGHBOR_CHANGE": "Cell lân cận/trạm mới chiếm vùng",
     "UL_INTERFERENCE": "Nhiễu uplink",
+    "UNDETERMINED": "Chưa xác định",
 }
 CAUSE_COLORS = {
     "OUTAGE": "#b71c1c", "SHADOWING": "#6a1b9a", "TILT_POWER_DRIFT": "#ef6c00",
     "AZIMUTH_DRIFT": "#1565c0", "OVERSHOOT": "#00838f", "NEIGHBOR_CHANGE": "#7cb342",
-    "UL_INTERFERENCE": "#5d4037",
+    "UL_INTERFERENCE": "#5d4037", "UNDETERMINED": "#9e9e9e",
 }
 CAUSE_ACTIONS = {
     "OUTAGE": "Kiểm tra nguồn, RRU, truyền dẫn tại trạm; xử lý khẩn cấp.",
@@ -324,6 +325,8 @@ CAUSE_ACTIONS = {
     "NEIGHBOR_CHANGE": "Sóng của cell không yếu đi, vùng xa chuyển sang cell khác: kiểm tra trạm mới, CIO/handover/neighbor "
                        "vừa thay đổi; nếu có chủ đích thì xác nhận làm chuẩn mới.",
     "UL_INTERFERENCE": "Kiểm tra nhiễu uplink (RSSI/PUSCH interference), nguồn nhiễu ngoài, tham số p0/alpha.",
+    "UNDETERMINED": "Chưa đủ bằng chứng kết luận nguyên nhân: xem nguyên nhân dự đoán, vị trí suy giảm và lịch sử cell; "
+                    "kiểm tra tại chỗ nếu cảnh báo kéo dài.",
 }
 
 

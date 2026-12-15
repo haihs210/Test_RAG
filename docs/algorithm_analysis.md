@@ -156,7 +156,7 @@ de phan biet cac nguyen nhan gan giong nhau, va (4) tranh dua cac "hang so
 thiet ke" khong chac chan vao logic phat hien/phan tich - luon uu tien so
 sanh voi baseline hoac nhom peer.
 
-## 5. Cac cai tien da trien khai sau khi chay tren du lieu Mentor that (nhom A-F)
+## 5. Cac cai tien da trien khai sau khi chay tren du lieu Mentor that (nhom A-G)
 
 Chi tiet ky thuat: `CLAUDE.md`; danh gia: `scripts/eval_detection_variants.py`.
 
@@ -168,6 +168,9 @@ Chi tiet ky thuat: `CLAUDE.md`; danh gia: `scripts/eval_detection_variants.py`.
 | D - Van hanh | Baseline ngay thuong / cuoi tuan; ngay dac biet; xac nhan 2 trong 3 ngay; RCA them "cell lan can / tram moi chiem vung" va "nhieu uplink", lich su thay doi cau hinh ENM; CHS tach chat luong hien tai / bien dong; file phan hoi cho ky su | `baseline.py`, `rca.py`, `health_score.py`, `feedback.py` |
 | E - Thay doi tu tu | CUSUM tren SSI; so voi van tay 4 tuan truoc; gop 3 ngay cho o it mau | `drift.py` |
 | F - Bo sung phieu | Ho so theo khoang cach (RSRP vung gan / vung xa, cho tilt/cong suat); dich chuyen mau (mat ty trong mau ma RSRP khong giam - tram khac chiem vung, loai "thong tin"); tram moi phu xa bao ngay; danh gia kich ban tu tu tu khi thay doi du lon | `detection.py`, `rca.py`, `evaluation.py` |
+| G - Do chinh xac RCA | Dong bang baseline khi su co keo dai (toi da 30 ngay, de mat song khong thanh "binh thuong" sau 2 tuan); canh bao co diem RCA < 0,5 cham them so voi tham chieu 4 tuan; diem hang dau < 0,3 -> "Chua xac dinh" | `baseline.py`, `pipeline.py`, `evaluation.py` |
 | Quy mo | Chay theo lo cell vung dia ly lien tuc (`run_batched`, ~5 MB bo nho/cell voi 56 ngay; ~26 nghin cell HCM khoang 1 gio tren mot may); tu hieu chuan nguong theo phan vi, co gioi han an toan | `pipeline.py`, `calibration.py` |
 
 Ket qua mo phong (4 seed, 80 cell x 56 ngay, co hieu ung cuoi tuan, tram moi, anten xoay dan, vat can lon dan), ban dau -> A-F: che chan 31% -> 97%, lech azimuth 22% -> 96%, tilt/cong suat 24% -> 97%, overshoot 100% -> 100%, anten xoay dan 48% -> 81% (97% tu khi xoay >= 15 do), vat can lon dan 0% -> 57% (85% tu khi suy hao >= 6 dB), tram moi chiem vung 6% -> 96%, bao dong gia 0,1% -> 0,0%. Chua kiem chung tren log Mentor nhieu ngay.
+
+RCA dung (cung bo du lieu, F -> F+G): mat song 70% -> 100%, che chan 90% -> 98%, anten xoay dan 73% -> 78% (87% tren canh bao co ket luan, 10% "Chua xac dinh"), vat can lon dan 84% -> 88% (99% tren canh bao co ket luan); nhom G1 con tang phat hien vat can lon dan 55% -> 61%. Bao dong gia khong doi.
