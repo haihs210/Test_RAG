@@ -41,6 +41,7 @@ from .detection import (
     merge_baselines,
     radial_profile_flags,
     sample_shift_flags,
+    trend_flags,
     rule_based_flags,
     time_series_flags,
 )
@@ -146,6 +147,11 @@ def _apply_special_and_persistence(detection: pd.DataFrame, cfg: CFSCDConfig) ->
         run.loc[sub.index[order]] = r
     detection["anomaly_run_days"] = run
     fast = bypass
+    if cfg.strong_votes_bypass is not None and "votes" in detection:
+        # H2: bang chung manh (khong tinh phieu chuoi thoi gian) -> bao ngay
+        strong = (detection["votes"] - detection.get("ts_flag", False).astype(int)) >= cfg.strong_votes_bypass
+        detection["strong_bypass"] = strong & raw
+        fast = fast | detection["strong_bypass"]
     if "peer_bypass" in detection:
         fast = fast | detection["peer_bypass"].astype(bool)
     detection["is_anomaly"] = eligible & ((run >= k) | fast)
@@ -280,6 +286,8 @@ class CoverageIntelligencePipeline:
             extra.append(radial_profile_flags(ring_direction, eff_rd, cfg))
         if cfg.sample_shift:
             extra.append(sample_shift_flags(ring_direction, eff_rd, cfg))
+        if cfg.trend_detection:
+            extra.append(trend_flags(ring_direction, cfg))
         detection = ensemble_vote(rule_df, ssi_df, ts_df, cfg, local_df, extra)
         ref_scalar = ref_direction = ref_rd = None
         detection["drift_alert"] = False
@@ -309,6 +317,23 @@ class CoverageIntelligencePipeline:
                 detection = detection.join(rsh)
                 detection["drift_votes"] += detection["ref_shift_flag"].fillna(False).astype(int)
             detection["drift_alert"] = (detection["drift_votes"] >= cfg.drift_votes_required) & ~detection["is_anomaly"]
+            if cfg.combined_votes_required is not None:
+                # H3: phieu ngay (khong tinh chuoi thoi gian) + phieu 4 tuan cong lai
+                # (moi kenh chi thay mot phan cua thay doi tu tu). Chan doan nhu
+                # canh bao thuong (so baseline; G2 cham them so 4 tuan neu yeu).
+                spatial = detection["votes"] - detection["ts_flag"].astype(int)
+                comb = (spatial + detection["drift_votes"]) >= cfg.combined_votes_required
+                detection["combined_alert"] = comb & ~detection["is_anomaly"] & ~detection["drift_alert"]
+                detection["is_anomaly"] = detection["is_anomaly"] | detection["combined_alert"]
+            if cfg.sustained_votes_days is not None:
+                # H6: tin hieu yeu nhung ben bi (mot phieu khong gian hoac 4 tuan
+                # hau nhu moi ngay) - thay doi tu tu o giai doan dau.
+                one = ((detection["votes"] - detection["ts_flag"].astype(int) + detection["drift_votes"]) >= 1)
+                cnt = one.astype(int).groupby(level=0, group_keys=False).apply(
+                    lambda s: s.sort_index().rolling(cfg.sustained_window_days, min_periods=cfg.sustained_window_days).sum())
+                sus = one & (cnt.reindex(detection.index).fillna(0) >= cfg.sustained_votes_days)
+                detection["sustained_alert"] = sus & ~detection["is_anomaly"] & ~detection["drift_alert"]
+                detection["is_anomaly"] = detection["is_anomaly"] | detection["sustained_alert"]
             detection["is_anomaly"] = detection["is_anomaly"] | detection["drift_alert"]
         if not cfg.peer_shape_votes:
             # Baseline nhom peer: bo phieu hinh dang (SSI, cum cuc bo), chi giu

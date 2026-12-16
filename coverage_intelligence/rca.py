@@ -283,6 +283,38 @@ def _score_patterns(
         scores["NEIGHBOR_CHANGE"] = scores.get("NEIGHBOR_CHANGE", 0.0) + 0.4 * min(
             _num("shift_mass_lost") / 0.15, 1.2) * stable * (1.0 - min(radial / 4.0, 1.0))
 
+    # --- Nhom H4: xu huong theo o trong 14 ngay (thay doi tu tu ma baseline
+    # truot da hap thu): cum o giam deu + (khong) co o tang deu ---
+    t_bins = _num("trend_n_bins")
+    if t_bins > 0 and _num("trend_total_db") < 0:
+        # mat mau manh: cum xu huong chi la phan ruoi cua mat song
+        tdown = min(-_num("trend_total_db") / 6.0, 1.2) * min(t_bins / 3.0, 1.0) * (1.0 - min(sample_drop / 0.4, 1.0))
+        # o tang phai CAN XUNG voi o giam (xoay: mat ben nay, duoc ben kia);
+        # vai o tang le te ben canh cum giam lon = nhieu, khong phai xoay
+        n_up = _num("trend_up_bins")
+        up = min(n_up / 3.0, 1.0) * float(np.clip((n_up / max(t_bins, 1.0) - 0.3) / 0.4, 0.0, 1.0))
+        # mot phia giam, phia kia tang = bup song xoay; chi giam = vat can
+        scores["AZIMUTH_DRIFT"] += 0.45 * tdown * up
+        scores["SHADOWING"] = scores["SHADOWING"] * (1.0 - 0.5 * up) + 0.4 * tdown * (1.0 - up)
+
+    # --- Nhom H5: cum suy giam cuc bo (Ring x Direction) hep theo huong, khong
+    # mat mau, khong co huong tot len -> vat can. Truoc day SHADOWING chi dung
+    # ty le huong xau di (bang Direction, 30 do) nen cum nho/vua (vd. so voi
+    # tham chieu 4 tuan) cho diem rat thap -> "Chua xac dinh". ---
+    l_bins = _num("local_n_bins")
+    if l_bins > 0 and _num("local_drop_db") < 0:
+        d0, d1 = _num("local_dir_start_deg"), _num("local_dir_end_deg")
+        span = (d1 - d0) % 360.0 or 360.0
+        narrow = 1.0 - float(np.clip((span - 120.0) / 120.0, 0.0, 1.0))
+        loc = min(-_num("local_drop_db") / 8.0, 1.2) * min(l_bins / 3.0, 1.0) * narrow
+        n_lup = _num("local_up_bins")
+        bal = min(n_lup / 3.0, 1.0) * float(np.clip((n_lup / l_bins - 0.2) / 0.3, 0.0, 1.0))
+        keep = (1.0 - min(sample_drop / 0.4, 1.0)) * (1.0 - min(frac_improved / 0.15, 1.0)) * (1.0 - bal)
+        scores["SHADOWING"] += 0.35 * loc * keep
+        # cum giam + cum tang can xung = bup song xoay
+        scores["AZIMUTH_DRIFT"] += 0.35 * loc * bal
+        scores["SHADOWING"] *= 1.0 - 0.4 * bal
+
     # --- UL_INTERFERENCE (D2, can KPI): ty le gioi han cong suat UL tang
     # hoac PUSCH SINR giam ro so voi baseline trong khi RSRP (duong xuong)
     # khong giam dang ke. ---

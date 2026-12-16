@@ -298,6 +298,42 @@ Per-alert miss analysis showed two failure modes:
 G1+G2 only), shadow growth 84% -> 88% (99% of concluded); G1 also raises
 shadow-growth detection 55% -> 61%. FPR unchanged. Variants V17-V19.
 
+### Group H: honest votes, trend vote, cluster-based RCA (opt-in, on in `real_data_config`)
+
+A second miss analysis found the time-series vote was a free vote: CUSUM never
+reset, so after early weekend/warm-up deviations it stayed past `h` and
+`ts_flag` was on for ~83% of normal cell-days - the "2 of N" ensemble was
+really "1 spatial vote + CUSUM". Fixes and compensating votes:
+- H1 `ts_robust`: EWMA/CUSUM/STL z-scores use the cell's own spread of
+  (x - baseline median) over `ts_scale_days` (28, floor = baseline MAD),
+  CUSUM input clipped at +/-`ts_clip` (4) and reset after each signal ->
+  `ts_flag` ~1% of normal cell-days.
+- H2 `strong_votes_bypass` (2): >= 2 non-time-series votes alert the same day
+  (`strong_bypass`, skips persistence; normal cells never had 2). Step
+  scenarios no longer miss day 0.
+- H3 `combined_votes_required` (2): spatial votes + 4-week drift votes
+  (`combined_alert`, diagnosed like a normal alert).
+- H6 `sustained_votes_days` (4 of `sustained_window_days` 5): any one
+  spatial/drift vote held most days (`sustained_alert`).
+- H4 `trend_detection` (`detection.trend_flags`): per ring x direction bin,
+  OLS slope over the last `trend_window_days` (14) data days after removing
+  the day's common ring shift (median over directions of each bin's
+  deviation from its own level - a mean, or a median of raw values, turns
+  the other bins of a shadowed ring into fake "rising" bins); clusters with
+  z <= -3 and total change <= -`trend_min_total_db` (3, calibrated) vote;
+  `trend_up_bins` counts significantly rising bins.
+- H5 RCA (always on, uses columns when present): a narrow local drop cluster
+  with no rising bins adds SHADOWING (direction-table `frac_degraded` alone
+  gave weak scores, esp. vs the 4-week reference -> UNDETERMINED);
+  `local_up_bins` (bins rising >= 3 MAD and >= `local_min_drop_db`) and
+  `trend_up_bins`, when balanced against the drop cluster, add AZIMUTH_DRIFT
+  and damp SHADOWING.
+4 seeds x 80 cells x 56 days, G (old) -> H: detection outage/shadow/tilt/
+azimuth 96-97% -> 100%, neighbor 96% -> 99%, azimuth creep 82% -> 86% (100%
+from 15 deg), shadow growth 61% -> 73% (99% from 6 dB); RCA azimuth 89% ->
+98%, creep 78% -> 98%, shadow growth 88% -> 99%; UNDETERMINED <= 0.5% per
+scenario (was up to 11%); FPR 0.02% unchanged. Variant V20.
+
 ### Scale (`run_batched`)
 
 HCM alone has ~26k 4G cells; the wide ring x direction table (408 bins) for

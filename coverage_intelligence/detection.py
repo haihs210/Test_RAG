@@ -20,6 +20,7 @@ gia so voi chi dung mot phuong phap duy nhat:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -255,6 +256,9 @@ def local_change_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaselin
         z = np.where(ok, (curr - med) / scale, np.nan)
         diff = np.where(ok, curr - med, np.nan)
     neg = np.nan_to_num(z, nan=0.0) <= -cfg.local_z_threshold
+    # H5: so o TANG ro (z >= nguong, tang >= local_min_drop_db) - xoay huong
+    # (mat ben nay, duoc ben kia) phan biet voi vat can (chi mat).
+    pos = (np.nan_to_num(z, nan=0.0) >= cfg.local_z_threshold) & (np.nan_to_num(diff, nan=0.0) >= cfg.local_min_drop_db)
 
     edges = list(cfg.ring_edges_m) + [np.inf]
     sector = 360.0 / n_dirs
@@ -290,6 +294,7 @@ def local_change_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaselin
         res["local_dir_end_deg"][i] = ((start + span) * sector) % 360 or 360.0
         flag[i] = len(comp) >= cfg.local_min_cluster_bins and drop <= -cfg.local_min_drop_db
     out = pd.DataFrame(res, index=idx)
+    out["local_up_bins"] = np.where(valid_row, pos.sum(axis=1), np.nan)
     out["local_flag"] = flag
     return out
 
@@ -331,6 +336,20 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
         # dung de chia"), tranh chia cho so gan 0 gay z-score "no" bat
         # thuong.
         mad_safe = np.where((mad > 1e-6) & ~np.isnan(mad), mad, np.nan)
+        if cfg.ts_robust:
+            # H1: thang do = do dao dong thuc cua do lech (x - med) cua chinh
+            # cell trong ts_scale_days ngay truoc (MAD x 1.4826), >= MAD baseline.
+            r = np.where(valid, x - med, np.nan)
+            dn = (pd.to_datetime(dates) - pd.Timestamp(dates[0])).days.to_numpy()
+            scale = mad_safe.copy()
+            for i in range(len(x)):
+                m = (dn < dn[i]) & (dn >= dn[i] - cfg.ts_scale_days) & ~np.isnan(r)
+                if m.sum() >= 7:
+                    h = r[m]
+                    s_ = 1.4826 * np.median(np.abs(h - np.median(h)))
+                    if np.isfinite(s_) and (np.isnan(scale[i]) or s_ > scale[i]):
+                        scale[i] = s_
+            mad_safe = scale
 
         ewma = np.full(len(x), np.nan)
         cusum_pos = np.full(len(x), 0.0)  # tong luy ke CUSUM phia duong (phat hien tang bat thuong)
@@ -365,6 +384,8 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # --- CUSUM: tich luy do lech (dev) qua tung ngay, co tru
                 # di "slack" k de loc nhieu nho ---
                 dev = (x[i] - med[i]) / mad_safe[i]
+                if cfg.ts_robust:
+                    dev = float(np.clip(dev, -cfg.ts_clip, cfg.ts_clip))
                 # cusum_pos chi tang khi dev > k (lech duong co y nghia),
                 # va luon >= 0 (max voi 0 "reset" ve 0 neu khong con lech).
                 cusum_pos[i] = max(0.0, (cusum_pos[i - 1] if i > 0 else 0.0) + dev - cfg.cusum_k)
@@ -374,6 +395,11 @@ def time_series_flags(scalar: pd.DataFrame, baseline: EffectiveBaseline, cfg: CF
                 # quyet dinh h (ve mot trong hai huong).
                 cusum_flag[i] = (cusum_pos[i] > cfg.cusum_h) or (cusum_neg[i] < -cfg.cusum_h)
                 cusum_abs_arr[i] = max(cusum_pos[i], -cusum_neg[i])
+                if cfg.ts_robust and cusum_flag[i]:
+                    # H1: CUSUM chuan - ve 0 sau khi bao (thay doi keo dai se
+                    # tich luy lai va bao tiep sau vai ngay).
+                    cusum_pos[i] = 0.0
+                    cusum_neg[i] = 0.0
 
                 # --- STL-lite: trung binh truot ngan han (stl_window ngay
                 # gan nhat, KHONG gom ngay hien tai) lam "xu huong", roi
@@ -433,7 +459,7 @@ def ensemble_vote(rule_df: pd.DataFrame, ssi_df: pd.DataFrame, ts_df: pd.DataFra
     # Nhom F: phieu ho so theo khoang cach (radial_flag), dich chuyen mau (shift_flag)
     for df in extra_dfs:
         out = out.join(df)
-        for c in ("radial_flag", "shift_flag"):
+        for c in ("radial_flag", "shift_flag", "trend_flag"):
             if c in df:
                 out["votes"] = out["votes"] + out[c].fillna(False).astype(int)
     out["is_anomaly"] = out["votes"] >= cfg.ensemble_votes_required
@@ -594,4 +620,102 @@ def sample_shift_flags(ring_direction: pd.DataFrame, baseline: "EffectiveBaselin
                    and delta > -cfg.shift_max_rsrp_drop_db)
     out = pd.DataFrame(res, index=idx)
     out["shift_flag"] = flag
+    return out
+
+
+def trend_flags(ring_direction: pd.DataFrame, cfg: CFSCDConfig) -> pd.DataFrame:
+    """H4 - Phieu xu huong tren ban do Ring x Direction.
+
+    Moi o: gia tri trung binh ngay da tru trung binh co trong so cua vong
+    (loai bo dao dong chung ca cell nhu hieu ung cuoi tuan), hoi quy tuyen
+    tinh theo ngay tren ``trend_window_days`` ngay du lieu gan nhat (ke ca
+    hom nay). z = do doc / sai so chuan. Cum o lien ke co z <= -trend_z va
+    tong thay doi (do doc x do dai cua so) <= -trend_min_total_db -> phieu.
+    ``trend_up_bins``: so o tang co y nghia (z >= trend_z, tong >= nguong) -
+    dau hieu xoay huong (mot phia giam, phia kia tang).
+    """
+    n_dirs = cfg.n_direction_sectors
+    mean_cols = [c for c in ring_direction.columns if c.endswith("_mean")]
+    count_cols = [c for c in ring_direction.columns if c.endswith("_count")]
+    n_rings = len(mean_cols) // n_dirs
+    nb = n_rings * n_dirs
+    edges = list(cfg.ring_edges_m) + [np.inf]
+    sector = 360.0 / n_dirs
+    cols = ["trend_n_bins", "trend_total_db", "trend_z_sum", "trend_up_bins", "trend_ring_start_m",
+            "trend_ring_end_m", "trend_dir_start_deg", "trend_dir_end_deg"]
+    out = pd.DataFrame(np.nan, index=ring_direction.index, columns=cols)
+    flag = pd.Series(False, index=ring_direction.index)
+    for cell_id, sub in ring_direction.groupby(level=0):
+        sub = sub.droplevel(0).sort_index()
+        dates = pd.DatetimeIndex(sub.index)
+        dn = ((dates - dates[0]).days).to_numpy(dtype=float)
+        x = sub[mean_cols].to_numpy(dtype=float)[:, :nb]
+        w = np.nan_to_num(sub[count_cols].to_numpy(dtype=float))[:, :nb]
+        ok = (w >= cfg.local_min_count) & ~np.isnan(x)
+        # Dao dong chung cua ca vong trong ngay (vd. cuoi tuan) = TRUNG VI theo
+        # huong cua do lech moi o so voi muc rieng cua o do (hang so theo o
+        # khong lam doi do doc). Trung vi: mot vai sector suy giam khong keo
+        # cac o khac thanh "tang" gia; do lech (khong phai gia tri) de bup
+        # song anten (huong manh/yeu) khong lam lech trung vi.
+        xr = np.where(ok, x, np.nan)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            dev = (xr - np.nanmedian(xr, axis=0, keepdims=True)).reshape(len(dn), n_rings, n_dirs)
+            common = np.nanmedian(dev, axis=2, keepdims=True)
+        v = np.nan_to_num((dev - common).reshape(len(dn), nb))
+        win = cfg.trend_window_days
+        res = np.full((len(dn), len(cols)), np.nan)
+        fl = np.zeros(len(dn), dtype=bool)
+        for i in range(len(dn)):
+            sel = (dn <= dn[i]) & (dn > dn[i] - win)
+            if sel.sum() < cfg.trend_min_days:
+                continue
+            m = ok[sel]
+            n = m.sum(axis=0)
+            good = n >= cfg.trend_min_days
+            if not good.any():
+                continue
+            t = np.where(m, dn[sel][:, None], 0.0)
+            y = np.where(m, v[sel], 0.0)
+            nn = np.maximum(n, 1)
+            tm = t.sum(0) / nn
+            ym = y.sum(0) / nn
+            dt = np.where(m, t - tm, 0.0)
+            sxx = (dt ** 2).sum(0)
+            b = np.where(sxx > 0, (dt * (y - ym)).sum(0) / np.where(sxx > 0, sxx, 1.0), 0.0)
+            r = np.where(m, y - ym - b * dt, 0.0)
+            s2 = (r ** 2).sum(0) / np.maximum(n - 2, 1)
+            se = np.sqrt(s2 / np.where(sxx > 0, sxx, np.inf))
+            se = np.maximum(se, 0.02)
+            z = np.where(good, b / se, 0.0)
+            total = b * (win - 1)
+            down = (z <= -cfg.trend_z) & (total <= -cfg.trend_min_total_db)
+            up = (z >= cfg.trend_z) & (total >= cfg.trend_min_total_db)
+            res[i, 3] = float(up.sum())
+            if not down.any():
+                continue
+            mm = down.reshape(n_rings, n_dirs)
+            zz = z.reshape(n_rings, n_dirs)
+            tt = total.reshape(n_rings, n_dirs)
+            best = None
+            for comp in _clusters(mm):
+                rs, ds = zip(*comp)
+                zs = float(np.sum(zz[rs, ds]))
+                if best is None or zs < best[0]:
+                    best = (zs, comp)
+            zs, comp = best
+            rs = np.array([c[0] for c in comp]); ds = np.array([c[1] for c in comp])
+            tot = float(np.mean(tt[rs, ds]))
+            dset = sorted(set(int(q) for q in ds))
+            gaps = [((dset[(k + 1) % len(dset)] - dset[k]) % n_dirs, k) for k in range(len(dset))]
+            gap, k = max(gaps)
+            start = dset[(k + 1) % len(dset)] if len(dset) > 1 else dset[0]
+            span = n_dirs - gap + 1 if len(dset) > 1 else 1
+            res[i, [0, 1, 2, 4, 5, 6, 7]] = [len(comp), tot, zs, edges[int(rs.min())], edges[int(rs.max()) + 1],
+                                             start * sector, ((start + span) * sector) % 360 or 360.0]
+            fl[i] = len(comp) >= cfg.local_min_cluster_bins and tot <= -cfg.trend_min_total_db
+        keys = pd.MultiIndex.from_arrays([[cell_id] * len(dates), dates])
+        out.loc[keys, cols] = res
+        flag.loc[keys] = fl
+    out["trend_flag"] = flag.astype(bool)
     return out

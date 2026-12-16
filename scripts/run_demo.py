@@ -36,7 +36,9 @@ EVAL_NOTE = ("Đây là một bộ dữ liệu (1 seed). Đánh giá 4 seed, 56 
              "24% → 97%, lệch azimuth 22% → 96%, overshoot 100% → 100%, trạm mới chiếm vùng 6% → 96%, anten xoay dần "
              "48% → 81% (97% từ khi xoay ≥ 15°), vật cản lớn dần 0% → 57% (85% từ khi suy hao ≥ 6 dB), báo động giả "
              "0,1% → 0,0%. Nhóm G (RCA), F → F+G: mất sóng 70% → 100%, che chắn 90% → 98%, anten xoay dần "
-             "73% → 78% (87% trên cảnh báo có kết luận, 10% “Chưa xác định”), vật cản lớn dần 84% → 88%. Với kịch bản thay đổi từ từ, những ngày đầu thay đổi còn nhỏ hơn dao động bình thường nên "
+             "73% → 78% (87% trên cảnh báo có kết luận, 10% “Chưa xác định”), vật cản lớn dần 84% → 88%. Nhóm H, G → H: phát hiện mất sóng/che chắn/tilt/lệch azimuth 96–97% → 100%, "
+             "vật cản lớn dần 61% → 73% (99% từ 6 dB), anten xoay dần 82% → 86% (100% từ 15°); RCA lệch azimuth "
+             "89% → 98%, anten xoay dần 78% → 98%, vật cản lớn dần 88% → 99%, “Chưa xác định” ≤ 0,5%. Với kịch bản thay đổi từ từ, những ngày đầu thay đổi còn nhỏ hơn dao động bình thường nên "
              "không thể và không nên báo.")
 
 
@@ -89,7 +91,9 @@ def main():
                     baseline_day_type="weekday_weekend", persistence_days=2,
                     drift_detection=True, local_pool_days=3,
                     radial_profile=True, sample_shift=True, peer_persistence_bypass_radius=0.5,
-                    incident_freeze_days=30, rca_reference_fallback_conf=0.5, rca_min_confidence=0.3)
+                    incident_freeze_days=30, rca_reference_fallback_conf=0.5, rca_min_confidence=0.3,
+                    ts_robust=True, strong_votes_bypass=2, combined_votes_required=2,
+                    sustained_votes_days=4, trend_detection=True)
     pipeline = CoverageIntelligencePipeline(CFSCDConfig(**improved) if args.improved else CFSCDConfig())
     result = pipeline.run(ue_reports, cells, alarms)
     compare_html = ""

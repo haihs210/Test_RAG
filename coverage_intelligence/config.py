@@ -260,6 +260,35 @@ class CFSCDConfig:
     # G3: diem hang dau < nguong -> top_cause = "UNDETERMINED" (nguyen nhan
     # du doan giu o ``top_cause_guess``).
     rca_min_confidence: Optional[float] = None
+    # Nhom H. H1: chuoi thoi gian "trung thuc" - z-score chia cho do dao dong
+    # thuc cua chinh cell (MAD cua do lech so voi baseline trong
+    # ``ts_scale_days`` ngay truoc, toi thieu bang MAD baseline), do lech CUSUM
+    # chan o +/-``ts_clip`` va CUSUM ve 0 sau moi lan bao. Khong co H1, CUSUM
+    # khong bao gio reset nen phieu chuoi thoi gian bat ~80% cell-ngay binh
+    # thuong (thanh phieu "mien phi").
+    ts_robust: bool = False
+    ts_scale_days: int = 28
+    ts_clip: float = 4.0
+    # H2: bang chung manh (>= so phieu nay, khong tinh phieu chuoi thoi gian)
+    # thi canh bao ngay, khong cho xac nhan nhieu ngay.
+    strong_votes_bypass: Optional[int] = None
+    # H3: tinh ca phieu kenh 4 tuan vao tong phieu (phieu ngay + phieu 4 tuan
+    # >= ``combined_votes_required``) - bat som thay doi tu tu khi moi kenh
+    # chi thay mot phan.
+    combined_votes_required: Optional[int] = None
+    # H4: phieu xu huong - do doc RSRP cua tung o (Ring x Direction, da tru
+    # trung binh vong cua ngay) tren ``trend_window_days`` ngay du lieu gan
+    # nhat; cum >= local_min_cluster_bins o co z <= -trend_z va tong thay
+    # doi <= -trend_min_total_db. Bat thay doi tu tu ma baseline truot hap thu.
+    # H6: mot phieu khong gian/4 tuan (bat ky) keo dai >= sustained_votes_days
+    # trong sustained_window_days ngay du lieu gan nhat -> canh bao.
+    sustained_votes_days: Optional[int] = None
+    sustained_window_days: int = 5
+    trend_detection: bool = False
+    trend_window_days: int = 14
+    trend_min_days: int = 8
+    trend_z: float = 3.0
+    trend_min_total_db: float = 3.0
     chs_quality_mode: str = "mean"
     chs_quality_weights: dict = field(
         default_factory=lambda: {"signal": 0.4, "cqi": 0.2, "uplink": 0.2, "drop": 0.2}
@@ -377,6 +406,12 @@ def real_data_config(
         incident_freeze_days=30,
         rca_reference_fallback_conf=0.5,
         rca_min_confidence=0.3,
+        # Nhom H
+        ts_robust=True,
+        strong_votes_bypass=2,
+        combined_votes_required=2,
+        sustained_votes_days=4,
+        trend_detection=True,
     )
     params.update(overrides)
     return CFSCDConfig(**params)

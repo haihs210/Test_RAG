@@ -49,6 +49,7 @@ LIMITS = {
     "ssi_cusum_h": 25.0,
     "radial_min_drop_db": 10.0,
     "shift_min_mass": 0.5,
+    "trend_min_total_db": 10.0,
 }
 
 
@@ -144,6 +145,12 @@ def calibrate_thresholds(
             props.append(_q(_shift_score("ref_"), 1 - t3))
         tighten("shift_min_mass", cfg.shift_min_mass, float(np.nanmax(props)), True,
                 "Dich chuyen mau: ty trong mau baseline cua cum mat mau")
+
+    # Nhom H4: phieu xu huong - tong thay doi cua cum trong cua so
+    if cfg.trend_detection and "trend_total_db" in d:
+        score = (-d["trend_total_db"]).where(d["trend_n_bins"] >= cfg.local_min_cluster_bins).fillna(0.0)
+        tighten("trend_min_total_db", cfg.trend_min_total_db, _q(score, 1 - target_rate), True,
+                "Xu huong: tong thay doi cua cum trong cua so (dB)")
 
     report = pd.DataFrame(rows)
     report["ty_le_muc_tieu"] = target_rate

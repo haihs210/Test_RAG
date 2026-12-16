@@ -76,6 +76,8 @@ VARIANTS.update({
     "V18_F_G1G2": {**_F, "incident_freeze_days": 30, "rca_reference_fallback_conf": 0.5},
     "V19_F_nhom_G": {**_F, "incident_freeze_days": 30, "rca_reference_fallback_conf": 0.5, "rca_min_confidence": 0.3},
 })
+VARIANTS["V20_G_nhom_H"] = {**VARIANTS["V19_F_nhom_G"], "ts_robust": True, "strong_votes_bypass": 2,
+                            "combined_votes_required": 2, "sustained_votes_days": 4, "trend_detection": True}
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--seeds", type=int, nargs="+", default=[3, 4, 5])

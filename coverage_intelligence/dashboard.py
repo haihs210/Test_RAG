@@ -353,13 +353,19 @@ def _fmt_location(r) -> str:
 def _votes_txt(r) -> str:
     parts = []
     for col, lab in [("rule_flag", "Quy tắc"), ("ssi_flag", "SSI"), ("local_flag", "Cụm"), ("ts_flag", "Chuỗi TG"),
-                     ("radial_flag", "Hồ sơ k/c"), ("shift_flag", "Dịch chuyển mẫu")]:
+                     ("radial_flag", "Hồ sơ k/c"), ("shift_flag", "Dịch chuyển mẫu"), ("trend_flag", "Xu hướng")]:
         if bool(r.get(col, False)):
             parts.append(lab)
     if bool(r.get("outage_bypass", False)):
         parts.append("Mất mẫu")
     if bool(r.get("peer_bypass", False)):
         parts.append("Trạm mới phủ xa (báo ngay)")
+    if bool(r.get("strong_bypass", False)):
+        parts.append("Bằng chứng mạnh (báo ngay)")
+    if bool(r.get("combined_alert", False)):
+        parts.append("Ghép kênh ngày + 4 tuần")
+    if bool(r.get("sustained_alert", False)):
+        parts.append("Tín hiệu kéo dài")
     return ", ".join(parts)
 
 
@@ -500,7 +506,9 @@ def _fig_detector_votes(res: PipelineResult) -> Optional[go.Figure]:
     labels, vals, cd = [], [], []
     for col, lab in [("rule_flag", "Quy tắc (RSRP/bán kính/số mẫu)"), ("ssi_flag", "SSI (hình dạng)"),
                      ("local_flag", "Cụm suy giảm cục bộ"), ("ts_flag", "Chuỗi thời gian (EWMA/CUSUM/STL)"),
-                     ("radial_flag", "Hồ sơ theo khoảng cách (nhóm F)"), ("shift_flag", "Dịch chuyển mẫu (nhóm F)")]:
+                     ("radial_flag", "Hồ sơ theo khoảng cách (nhóm F)"), ("shift_flag", "Dịch chuyển mẫu (nhóm F)"),
+                     ("trend_flag", "Xu hướng 14 ngày (nhóm H)"), ("combined_alert", "Ghép kênh ngày + 4 tuần (nhóm H)"),
+                     ("sustained_alert", "Tín hiệu yếu kéo dài (nhóm H)")]:
         if col in a:
             f = a[col].fillna(False).astype(bool)
             labels.append(lab)
